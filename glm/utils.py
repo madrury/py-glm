@@ -10,22 +10,11 @@ from formulaic.parser.types import Token
 
 from glm.types import (
     DesignMatrix,
-    Offset,
-    ResponseVector,
     Standardization,
     ConstraintFormula,
 )
 
 STANDARDIZATIONS: tuple[str, ...] = get_args(Standardization.__value__)
-
-
-def is_commensurate(X: DesignMatrix, y: ResponseVector) -> bool:
-    return bool(X.shape[0] == y.shape[0])
-
-
-def check_commensurate(X: DesignMatrix, y: ResponseVector) -> None:
-    if not is_commensurate(X, y):
-        raise ValueError("X and y are not commensurate.")
 
 
 def has_intercept_column(X: DesignMatrix) -> bool:
@@ -46,29 +35,6 @@ def check_finite(name: str, v: npt.NDArray[Any]) -> None:
     prediction can use."""
     if has_non_finite_values(v):
         raise ValueError(f"{name} contains missing (NaN) or infinite values.")
-
-
-def has_same_length(v: npt.NDArray[Any], w: npt.NDArray[Any]) -> bool:
-    return bool(v.shape[0] == w.shape[0])
-
-
-def check_offset(y: ResponseVector, offset: Offset) -> None:
-    if not has_same_length(y, offset):
-        raise ValueError("Offset array and y are not the same length.")
-
-
-def check_weights(
-    name: str, y: ResponseVector, weights: npt.NDArray[np.float64] | None
-) -> npt.NDArray[np.float64]:
-    """Check one kind of weights, defaulting to ones."""
-    if weights is None:
-        return np.ones(y.shape[0])
-    if not has_same_length(y, weights):
-        raise ValueError(f"{name} and y are not the same length.")
-    check_finite(name, weights)
-    if np.any(weights < 0):
-        raise ValueError(f"{name} must be non-negative.")
-    return weights
 
 
 def check_full_rank(X: DesignMatrix, X_names: list[str]) -> None:

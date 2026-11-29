@@ -6,7 +6,7 @@ from typing import Self
 import numpy as np
 import pandas as pd
 
-from glm.encoding import encode_design, encode_response, learn_formula
+from glm.encoding import EncodedData, encode_design, encode_response, learn_formula
 from glm.families import ExponentialFamily, TestDistribution
 from glm.standardize import Standardizer, check_standardizer
 from glm.hypothesis import HypothesisTests
@@ -29,6 +29,7 @@ from glm.types import (
     LinearPredictor,
     MeanVector,
     Offset,
+    RowSeries,
     PValueVector,
     PrecisionWeights,
     ResponseVector,
@@ -38,13 +39,9 @@ from glm.types import (
     VarianceVector,
 )
 from glm.utils import (
-    check_commensurate,
-    check_finite,
     check_full_rank,
     check_intercept,
-    check_offset,
     check_standardization,
-    check_weights,
     default_X_names,
     default_y_name,
     has_intercept_column,
@@ -89,26 +86,21 @@ class FitInputs:
     has_binary_response: bool
     X_hash: str
 
-    def check(
-        self,
-        offset: Offset | None,
-        frequency_weights: FrequencyWeights | None,
-        precision_weights: PrecisionWeights | None,
-    ) -> None:
-        """Raise if the given inputs don't match those the model was fit
-        with."""
+    def check(self, data: EncodedData) -> None:
+        """Raise if the optional inputs encoded in data don't match those the
+        model was fit with."""
         mismatches = []
         for name, was_given, is_given in [
-            ("offset", self.has_offset, offset is not None),
+            ("offset", self.has_offset, data.offset is not None),
             (
                 "frequency_weights",
                 self.has_frequency_weights,
-                frequency_weights is not None,
+                data.frequency_weights is not None,
             ),
             (
                 "precision_weights",
                 self.has_precision_weights,
-                precision_weights is not None,
+                data.precision_weights is not None,
             ),
         ]:
             if was_given and not is_given:
@@ -277,9 +269,9 @@ class GLM:
         X_names: list[str] | None = None,
         y_name: str | None = None,
         warm_start: CoefficientVector | None = None,
-        offset: Offset | None = None,
-        frequency_weights: FrequencyWeights | None = None,
-        precision_weights: PrecisionWeights | None = None,
+        offset: Offset | RowSeries | None = None,
+        frequency_weights: FrequencyWeights | RowSeries | None = None,
+        precision_weights: PrecisionWeights | RowSeries | None = None,
         max_iter: int = 100,
         tol: float = 1e-8,
         validate_intercept: bool = True,
@@ -287,6 +279,12 @@ class GLM:
         """Fit the GLM model to training data.
 
         Fitting the model uses the well known Fisher scoring algorithm.
+
+        The per-row vectors, offset and weights, must follow X's type. With a
+        numpy array X, they must be numpy arrays. With a DataFrame X, a numpy
+        array is matched to X's rows by position, and a pandas Series by label:
+        its index must equal X's, or fit raises. The same holds wherever these
+        vectors are passed: predict, score, the bootstraps, and the ridge paths.
 
         Parameters
         ----------
@@ -311,18 +309,18 @@ class GLM:
             mean of the target array, and all other parameter estimates will be
             initialized to zero.
 
-        offset: array, shape (n_samples, )
+        offset: array or pd.Series, shape (n_samples, )
             Offsets for samples. If provided, the model fit is
                 E[Y|X] = family.inv_link(X @ coef + offset)
             This is specially useful in models with exposures, as in Poisson
             regression.
 
-        frequency_weights: array, shape (n_samples, )
+        frequency_weights: array or pd.Series, shape (n_samples, )
             How many identical observations each row stands for, e.g. for data
             compressed by storing repeated records once, with a count. Fitting
             with them is equivalent to fitting to the expanded data.
 
-        precision_weights: array, shape (n_samples, )
+        precision_weights: array or pd.Series, shape (n_samples, )
             How much more precise each row's response is than a single
             observation's: the response's variance is the family's variance
             divided by the weight. For example, a proportion of successes,
@@ -371,32 +369,43 @@ class GLM:
         The two weights can be combined: each row's weight in the deviance is
         their product.
         """
-        design_matrix, response = self._prepare_data(X, y, formula, X_names, y_name)
-        self._X_hash = hash(design_matrix.tobytes())
-        self._y_hash = hash(response.tobytes())
-        return self._fit(
-            design_matrix,
-            response,
-            warm_start=warm_start,
+        data = self._encode_training_data(
+            X,
+            y,
+            formula,
+            X_names=X_names,
+            y_name=y_name,
             offset=offset,
             frequency_weights=frequency_weights,
             precision_weights=precision_weights,
+        )
+        return self._fit(
+            data,
+            warm_start=warm_start,
             max_iter=max_iter,
             tol=tol,
             validate_intercept=validate_intercept,
         )
 
-    def _prepare_data(
+    def _encode_training_data(
         self,
         X: DesignMatrix | DesignFrame,
         y: ResponseVector | None,
         formula: ModelFormula | None,
+        *,
         X_names: list[str] | None,
         y_name: str | None,
-    ) -> tuple[DesignMatrix, ResponseVector]:
-        """Check the training data, and turn it into a design matrix and
-        response vector, remembering the model's formula specs and feature
-        names."""
+        offset: Offset | RowSeries | None,
+        frequency_weights: FrequencyWeights | RowSeries | None,
+        precision_weights: PrecisionWeights | RowSeries | None,
+    ) -> EncodedData:
+        """Learn the model's encoding from its training data, and encode it.
+
+        With a formula, the formula's specs are learned from X, and stored on
+        the model with the column names. Without one, X is already the design
+        matrix, and only the names are stored. Either way, the per-row vectors
+        are then encoded with the design matrix (see EncodedData.from_inputs).
+        """
         if formula:
             if not isinstance(X, pd.DataFrame):
                 raise TypeError(
@@ -431,54 +440,53 @@ class GLM:
             else:
                 self.y_name = default_y_name()
             design_matrix, response = X, y
-        return design_matrix, response
+        return EncodedData.from_inputs(
+            X,
+            design_matrix,
+            response,
+            offset=offset,
+            frequency_weights=frequency_weights,
+            precision_weights=precision_weights,
+        )
 
     def _fit(
         self,
-        X: DesignMatrix,
-        y: ResponseVector,
+        data: EncodedData,
         *,
         warm_start: CoefficientVector | None,
-        offset: Offset | None,
-        frequency_weights: FrequencyWeights | None,
-        precision_weights: PrecisionWeights | None,
         max_iter: int,
         tol: float,
         validate_intercept: bool,
         standardizer: Standardizer | None = None,
     ) -> Self:
-        """Fit the GLM model to some training data.
-
-        This method expects X and y to be numpy arrays.
+        """Fit the GLM model to some encoded training data, which must have a
+        response.
 
         A caller fitting several penalized models to the same X, such as a
-        RidgePath fitting to the same data with various alphas, may pass a
+        RidgePath fitting to the same data with various alphas, may pass a fit
         Standardizer. This allows learning a standardizer only once.
 
-        If no standardizer is passed, one is learned here.
+        If no standardizer is passed, one is learned here then discarded, the
+        coefficients are stored on the original scale, so standardization is not
+        needed to score the model.
         """
-        check_commensurate(X, y)
-        check_finite("X", X)
-        check_finite("y", y)
-        # Record which optional inputs were given before the defaults below
-        # replace the missing ones with their default values.
+        X = data.design
+        y = data.required_response()
+        # Record which optional inputs were given, before using defaults for
+        # the missing ones.
         fit_inputs = FitInputs(
-            has_offset=offset is not None,
-            has_frequency_weights=frequency_weights is not None,
-            has_precision_weights=precision_weights is not None,
+            has_offset=data.offset is not None,
+            has_frequency_weights=data.frequency_weights is not None,
+            has_precision_weights=data.precision_weights is not None,
             has_binary_response=bool(np.all((y == 0) | (y == 1))),
             X_hash=hash_array(X),
         )
         if validate_intercept:
             check_intercept(X)
-        if offset is None:
-            offset = np.zeros(X.shape[0])
-        check_offset(y, offset)
-        check_finite("offset", offset)
-        frequency_weights = check_weights("frequency_weights", y, frequency_weights)
-        precision_weights = check_weights("precision_weights", y, precision_weights)
+        offset = data.offset_or_zeros()
+        frequency_weights = data.frequency_weights_or_ones()
         # Each row's weight on its contribution to the deviance.
-        deviance_weights: DevianceWeights = frequency_weights * precision_weights
+        deviance_weights = data.deviance_weights()
         # A ridge penalty makes the fit well defined even when the matrix is
         # rank deficient.
         if not self._is_regularized():
@@ -564,7 +572,7 @@ class GLM:
         return self
 
     def predict(
-        self, X: DesignMatrix | DesignFrame, offset: Offset | None = None
+        self, X: DesignMatrix | DesignFrame, offset: Offset | RowSeries | None = None
     ) -> MeanVector:
         """Return predictions from a fit model (estimates of E[y | X]).
 
@@ -597,7 +605,7 @@ class GLM:
         X: array, shape (n_samples, n_features) or pd.DataFrame
             Inference data.
 
-        offset: array, shape (n_samples, )
+        offset: array or pd.Series, shape (n_samples, )
             Offsets to add on the linear predictor when making predictions.
 
         Returns
@@ -609,22 +617,17 @@ class GLM:
             raise ValueError(
                 "Model is not fit, and cannot be used to make predictions."
             )
-        X = self.design_matrix(X)
-        check_finite("X", X)
-        η = X @ self.coef_
-        if offset is not None:
-            check_finite("offset", offset)
-            η = η + offset
-        return self.family.inv_link(η)
+        data = EncodedData.from_inputs(X, self.design_matrix(X), offset=offset)
+        return self._mean(data)
 
     def score(
         self,
         X: DesignMatrix | DesignFrame,
-        y: ResponseVector,
+        y: ResponseVector | RowSeries,
         *,
-        offset: Offset | None = None,
-        frequency_weights: FrequencyWeights | None = None,
-        precision_weights: PrecisionWeights | None = None,
+        offset: Offset | RowSeries | None = None,
+        frequency_weights: FrequencyWeights | RowSeries | None = None,
+        precision_weights: PrecisionWeights | RowSeries | None = None,
     ) -> Deviance:
         """Return the deviance of a fit model on a given dataset.
 
@@ -636,10 +639,10 @@ class GLM:
         y: array, shape (n_samples, )
             Response vector aligned to X.
 
-        offset: array, shape (n_samples, )
+        offset: array or pd.Series, shape (n_samples, )
             Offsets to add on the linear predictor, as for predict.
 
-        frequency_weights, precision_weights: arrays, shape (n_samples, )
+        frequency_weights, precision_weights: arrays or pd.Series, shape (n_samples, )
             Weights on each row's contribution to the deviance, as for fit.
 
         Returns
@@ -647,11 +650,25 @@ class GLM:
         deviance: float
             The model's deviance on the data.
         """
-        check_finite("y", y)
-        frequency_weights = check_weights("frequency_weights", y, frequency_weights)
-        precision_weights = check_weights("precision_weights", y, precision_weights)
-        deviance_weights: DevianceWeights = frequency_weights * precision_weights
-        return self.family.deviance(y, self.predict(X, offset=offset), deviance_weights)
+        if self.coef_ is None:
+            raise ValueError("Model is not fit, and cannot be scored.")
+        data = EncodedData.from_inputs(
+            X,
+            self.design_matrix(X),
+            y,
+            offset=offset,
+            frequency_weights=frequency_weights,
+            precision_weights=precision_weights,
+        )
+        return self.family.deviance(
+            data.required_response(), self._mean(data), data.deviance_weights()
+        )
+
+    def _mean(self, data: EncodedData) -> MeanVector:
+        """The fit model's estimate of E[y | X] for encoded data."""
+        assert self.coef_ is not None
+        η = data.design @ self.coef_ + data.offset_or_zeros()
+        return self.family.inv_link(η)
 
     def design_matrix(self, X: DesignMatrix | DesignFrame) -> DesignMatrix:
         """Return the design matrix a fit model uses for the given data.
@@ -884,7 +901,7 @@ class GLM:
         y: array, shape (n_samples, )
             The response.
 
-        offset: array, shape (n_samples, )
+        offset: array or pd.Series, shape (n_samples, )
             The offset on the linear predictor.
 
         deviance_weights: array, shape (n_samples, )
@@ -994,11 +1011,13 @@ class GLM:
             f"got a {type(X)}"
         )
 
-    def _copy_formula(self, other: "GLM") -> None:
-        """Inject another model's formula and specs, so that this model, fit to
-        that model's design matrix, can make predictions from data frames."""
+    def _copy_encoding(self, other: "GLM") -> None:
+        """Inject another model's formula, specs and column names, so that this
+        model, fit to that model's design matrix, has the same names, and can
+        make predictions from data frames."""
         self.formula = other.formula
         self.X_spec, self.y_spec = other.X_spec, other.y_spec
+        self.X_names, self.y_name = other.X_names, other.y_name
 
 
 def has_converged(
