@@ -68,6 +68,32 @@ def test_non_finite_estimates_raise(X: np.ndarray) -> None:
         GLM(Bernoulli()).fit(X, np.zeros(N))
 
 
+def test_bernoulli_separated_data_raises() -> None:
+    X = np.column_stack([np.ones(4), np.array([-2.0, -1.0, 1.0, 2.0])])
+    y = np.array([0.0, 0.0, 1.0, 1.0])
+    with pytest.raises(ValueError, match="not finite"):
+        GLM(Bernoulli()).fit(X, y)
+
+
+def test_bernoulli_fit_and_score_with_saturated_observations() -> None:
+    import statsmodels.api as sm
+
+    rng = np.random.default_rng(42)
+    x = rng.normal(0.0, 15.0, size=200)
+    X = np.column_stack([np.ones_like(x), x])
+    p = 1.0 / (1.0 + np.exp(-(0.1 + 1.0 * x)))
+    y = rng.binomial(1, p).astype(np.float64)
+
+    reference = sm.GLM(y, X, family=sm.families.Binomial()).fit()
+    model = GLM(Bernoulli()).fit(X, y)
+
+    assert model.coef_ is not None
+    assert model.deviance_ is not None
+    np.testing.assert_allclose(model.coef_, reference.params, rtol=1e-6)
+    np.testing.assert_allclose(model.deviance_, reference.deviance, rtol=1e-6)
+    np.testing.assert_allclose(model.score(X, y), reference.deviance, rtol=1e-6)
+
+
 def test_repr() -> None:
     model = GLM(Poisson(), alpha=0.5)
     assert repr(model) == "GLM(family=Poisson(), alpha=0.5, standardize='continuous')"

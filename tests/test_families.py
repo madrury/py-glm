@@ -203,6 +203,36 @@ def test_poisson_unit_deviance_with_zero_counts() -> None:
     np.testing.assert_allclose(Poisson().unit_deviance(np.zeros(2), mu), 2 * mu)
 
 
+def test_bernoulli_boundary_means_are_not_nan() -> None:
+    family = Bernoulli()
+    np.testing.assert_array_equal(
+        family.unit_deviance(np.array([0.0, 1.0]), np.array([0.0, 1.0])),
+        np.array([0.0, 0.0]),
+    )
+    np.testing.assert_array_equal(
+        family.unit_deviance(np.array([0.0, 1.0]), np.array([1.0, 0.0])),
+        np.array([np.inf, np.inf]),
+    )
+    np.testing.assert_array_equal(
+        family.working_weights(
+            np.array([-1000.0, 100.0]), np.array([0.0, 1.0]), np.ones(2)
+        ),
+        np.array([0.0, 0.0]),
+    )
+
+
+def test_poisson_zero_mean_is_not_nan() -> None:
+    family = Poisson()
+    np.testing.assert_array_equal(
+        family.unit_deviance(np.array([0.0, 1.0]), np.array([0.0, 0.0])),
+        np.array([0.0, np.inf]),
+    )
+    np.testing.assert_array_equal(
+        family.working_weights(np.array([-1000.0]), np.array([0.0]), np.ones(1)),
+        np.array([0.0]),
+    )
+
+
 @pytest.mark.parametrize("family", [Bernoulli(), Poisson()], ids=repr)
 def test_discrete_samples_need_whole_number_weights(family: ExponentialFamily) -> None:
     with pytest.raises(ValueError, match="precision_weights must be whole numbers"):
