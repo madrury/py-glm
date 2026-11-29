@@ -152,7 +152,7 @@ def test_invalid_weights_raise(kind: str) -> None:
     negative[0] = -1.0
     with pytest.raises(ValueError, match=f"{kind} must be non-negative"):
         GLM(Poisson()).fit(X, y, **{kind: negative})
-    with pytest.raises(ValueError, match=f"{kind} and y are not the same length"):
+    with pytest.raises(ValueError, match=f"{kind} has shape .*one value per row"):
         GLM(Poisson()).fit(X, y, **{kind: np.ones(N - 1)})
 
 

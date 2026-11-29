@@ -25,12 +25,13 @@ from glm.types import (
     TestStatisticName,
 )
 
+
 @dataclass(frozen=True)
 class TestDistribution:
     """The reference distribution for a test of linear hypothesis. Encapsulates
     the test statistic's name, the reference distribution's name, and its
     distribution under the linear hypothesis.
-    
+
     This is placed here, instead of hypothesis.py, to avoid circular importing.
     """
 
@@ -153,7 +154,7 @@ class ExponentialFamily(ABC):
         residual_df: float
             The residual degrees of freedom. Used in the case where dispersion
             is estimated, becomes the dof parameter for the denominator of F.
-        
+
         Returns
         -------
         distribution: TestDistribution
@@ -176,7 +177,7 @@ class ExponentialFamily(ABC):
         ----------
         T: float
             Test statistic.
-        
+
         q: int
             Count of linearly independent constraints.
 
@@ -186,7 +187,7 @@ class ExponentialFamily(ABC):
             Test statistic.
         """
         if self.has_dispersion:
-            return T/q
+            return T / q
         return T
 
     def deviance(

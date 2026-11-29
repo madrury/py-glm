@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from glm.families import Bernoulli, Poisson
+from glm.encoding import EncodedData
 from glm.glm import GLM
 from glm.standardize import Standardizer
 from glm.types import Standardization
@@ -187,12 +188,8 @@ def _fit_with_standardizer(
     weights: np.ndarray | None = None,
 ) -> GLM:
     return GLM(Poisson(), alpha=2.0)._fit(
-        X,
-        y,
+        EncodedData.from_inputs(X, X, y, frequency_weights=weights),
         warm_start=None,
-        offset=None,
-        frequency_weights=weights,
-        precision_weights=None,
         max_iter=100,
         tol=0.1**5,
         validate_intercept=True,

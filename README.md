@@ -171,7 +171,7 @@ stored once with their count, give the same fit as all the policies:
 ```python
 rows = df[["region", "claims"]].value_counts().rename("n").reset_index()
 compressed_model = GLM(family=Poisson()).fit(
-    rows, formula="claims ~ C(region)", frequency_weights=rows["n"].to_numpy()
+    rows, formula="claims ~ C(region)", frequency_weights=rows["n"]
 )
 ```
 
@@ -186,7 +186,7 @@ same fit as its count of claims with the offset:
 rate_model = GLM(family=Poisson()).fit(
     df.assign(rate=df["claims"] / df["exposure"]),
     formula="rate ~ cs(age, df=5, constraints='center') + vehicle_value + C(region)",
-    precision_weights=df["exposure"].to_numpy(),
+    precision_weights=df["exposure"],
 )
 ```
 

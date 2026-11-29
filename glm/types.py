@@ -41,6 +41,16 @@ type ResponseVector = npt.NDArray[np.floating[Any] | np.integer[Any]]
 """The observed response y, shape (n,). May be integer valued, e.g. counts or
 binary outcomes."""
 
+type RowSeries = pd.Series
+"""A per-row numeric vector given as a pandas Series, such as a column of the
+data frame X: y, an offset, or weights. It's only accepted at point of use when
+X is a DataFrame, and its index must equal X's, so its values are matched to X's
+rows by label."""
+
+type RowVectorName = Literal["y", "offset", "frequency_weights", "precision_weights"]
+"""The name of a per-row vector that accompanies X, as its argument is named in
+fit, predict and the other public methods. Used in error messages."""
+
 type Offset = npt.NDArray[np.float64]
 """A known term added to the linear predictor, shape (n,)."""
 

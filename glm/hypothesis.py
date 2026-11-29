@@ -1,6 +1,7 @@
 """This module encapsulates various hypothesis tests associated with generalized
 linear models.
 """
+
 from __future__ import annotations
 from typing import cast, TYPE_CHECKING
 import numpy as np
@@ -71,7 +72,7 @@ class ConstraintEquation:
         ----------
         C: ConstraintMatrix
             Left hand side, matrix of shape (q, p).
-        
+
         c: ConstraintValues
             Right hand side, vector of shape (q,). Defaults to zero.
         """
@@ -80,9 +81,11 @@ class ConstraintEquation:
         return cls(C, c, f"Cβ = c, C of shape {C.shape}")
 
     @classmethod
-    def from_constraint_formula(cls, formula: ConstraintFormula, names: list[str]) -> Self:
+    def from_constraint_formula(
+        cls, formula: ConstraintFormula, names: list[str]
+    ) -> Self:
         """Construct a ConstraintEquation from a formula listing explicit
-        constraint equations. 
+        constraint equations.
 
         Valid examples:
             from_constraint_formula('x1 = x2, x2 = x3', names=model.X_names)
@@ -90,16 +93,16 @@ class ConstraintEquation:
             from_constraint_formula('x1, x2', names=model.X_names)
             from_constraint_formula('C(x)[T.a] = 0', names=model.X_names)
             from_constraint_formula('cs(x, df=3)[1] = 0', names=model.X_names)
-        
+
         Invalid Examples:
             from_constraint_formula('x1 = x2 = x3', names=model.X_names)
             from_constraint_formula('x1 = x2 = 0', names=model.X_names)
-        
+
         Parameters
         ----------
         formula: ConstraintFormula
             Formula listing the linear constraints.
-        
+
         names: list[str]
             Full list of design column names for model, in order the model
             expects them. Enumerates all terms that may appear in the constraint
@@ -117,38 +120,34 @@ class ConstraintEquation:
 
     @classmethod
     def from_null_model_formula(
-        cls, 
-        model: GLM, 
-        formula: ModelFormula, 
-        X: DesignFrame, 
-        tol: float = 1e-6
+        cls, model: GLM, formula: ModelFormula, X: DesignFrame, tol: float = 1e-6
     ) -> Self:
         """Construct a ConstraintEquation from a formula specifying a null model
-        nested within a full model. 
+        nested within a full model.
 
         For example:
             model = GLM(family=Gaussian()).fit(X, formula='y ~ x1 + x2 + x3')
             ConstraintEquation.from_null_model_formula(model, 'y ~ x1', X)
-        
+
         In the example, the null hypothesis being asserted is equivalent to:
             ConstraintEquation.from_constraint_formula(
-                'x2 = 0, x3 = 0', 
+                'x2 = 0, x3 = 0',
                 names=model.X_names
             )
-        
+
         but more sophisticated uses are possible, for example:
             model = GLM(family=Gaussian()).fit(
                 X, formula='y ~ cs(x, df=3, constraints="center")'
             )
             ConstraintEquation.from_null_model_formula(model, 'y ~ x', X)
-        
+
         asserts the null that the effect of x on y is linear. This still works
         because the models are *nested*: there is a linear mapping A from the
         parameter space of the null model into the parameter space of the
         full model that preserves model predictions. For example: linear
         functions are within the span of cubic spline basis functions, there is
         a choice of spline parameters that give every possible linear function.
-        
+
         This method constructs the constraint matrix C by first constructing the
         mapping A by least squares, c is always zero. The constraint equations
         then span the null space of Aᵗ.
@@ -169,11 +168,11 @@ class ConstraintEquation:
 
         formula: ModelFormula
             Formula specification for the null model.
-        
+
         X: DesignFrame
             The design frame used to train the full model. This will raise if
             the exact same training data is not recovered, checked with a hash.
-        
+
         tol: float
             Tolerance for the relative residuals used when testing if the
             designs are nested.
@@ -184,7 +183,7 @@ class ConstraintEquation:
             )
         X_full = encode_design(model.X_spec, X)
         if (
-            model.fit_inputs_ is not None 
+            model.fit_inputs_ is not None
             and hash_array(X_full) != model.fit_inputs_.X_hash
         ):
             raise ValueError(
@@ -195,14 +194,12 @@ class ConstraintEquation:
                 f"X hash: {hash_array(X_full)}"
             )
         X_null = cast(
-            DesignMatrix, 
-            np.asarray(learn_formula(formula, X, penalized=False).rhs)
+            DesignMatrix, np.asarray(learn_formula(formula, X, penalized=False).rhs)
         )
         A, _, rank, _ = np.linalg.lstsq(X_full, X_null)
         residuals = X_full @ A - X_null
         is_nested = all(
-            np.linalg.norm(residuals, axis=0) <= 
-            tol * np.linalg.norm(X_null, axis=0)
+            np.linalg.norm(residuals, axis=0) <= tol * np.linalg.norm(X_null, axis=0)
         )
         # TODO: Is it worth providing an example vector that is not
         # representable?
@@ -275,7 +272,7 @@ class WaldTestResult:
 def _wald(model: GLM, constraint: ConstraintEquation) -> WaldTestResult:
     """Core calculation for Wald tests."""
     if (
-        model.coef_ is None 
+        model.coef_ is None
         or model.information_matrix_ is None
         or model.n is None
         or model.p is None
@@ -291,9 +288,7 @@ def _wald(model: GLM, constraint: ConstraintEquation) -> WaldTestResult:
         )
     q, rdof = C.shape[0], model.n - model.p
     r = C @ model.coef_ - c
-    W = float(
-        r.T @ np.linalg.solve(C @ model.coef_covariance_matrix_ @ C.T, r)
-    )
+    W = float(r.T @ np.linalg.solve(C @ model.coef_covariance_matrix_ @ C.T, r))
     statistic = model.family.joint_test_statistic(W, q)
     null = model.family.joint_test(q, rdof)
     p_value = float(null.distribution.sf(statistic))
@@ -317,16 +312,16 @@ class HypothesisTests:
         model.tests.wald('x1, x2')              <- Zero right hand side inferred
         model.tests.wald('C(x)[T.a] = 0')       <- Category level `a`
         model.tests.wald('cs(x, df=3)[1] = 0')  <- One spline basis coefficient
-    
+
     Shorthands that use multiple = signs in one constraint equation are not
     supported. These are invalid:
 
         model.tests.wald('x1 = x2 = x3')
         model.tests.wald('x1 = x2 = 0')
-    
+
     The special case model.tests.wald('x1 = 0') is the usual null test on single
     coefficients.
-    
+
     Method 2: Nested Models:
     Specify a formula for a sub-model of a full model using the `null` keyword.
     This method requires re-supplying the training data for the full model, as
@@ -334,20 +329,20 @@ class HypothesisTests:
 
         model = GLM(Poisson()).fit(X, formula='y ~ x1 + x2 + x3')
         model.tests.wald(null='y ~ x1', X=X)
-    
+
     Testing that an effect is linear:
 
         model = GLM(Poisson()).fit(
             X, formula='y ~ cs(x, df=5, constraints="center")'
         )
         model.tests.wald(null='y ~ x', X=X)
-    
+
     Method 3: Explicit constraint arrays:
     This is intended to be an uncommonly used escape hatch. You may construct
     your own constraint equation Cβ = c:
 
         model.tests.wald(constraint=ConstraintEquation.from_arrays(C, c))
-    
+
     For details of each flavor of test, see the corresponding method.
     """
 
@@ -355,12 +350,12 @@ class HypothesisTests:
         self.model = model
 
     def wald(
-        self, 
-        hypothesis: ConstraintFormula | None = None, 
-        *, 
+        self,
+        hypothesis: ConstraintFormula | None = None,
+        *,
         null: ModelFormula | None = None,
         constraint: ConstraintEquation | None = None,
-        X: DesignFrame | None = None
+        X: DesignFrame | None = None,
     ) -> WaldTestResult:
         """A Wald test whose null hypothesis is a linear constraint equation on
         model coefficients Cβ = c.
@@ -392,7 +387,7 @@ class HypothesisTests:
         X: DesignFrame | None
             Training data for full model, needed to construct the constraint
             equations in the nested case.
-        
+
         Returns
         -------
         result: WaldTestResult
@@ -404,20 +399,16 @@ class HypothesisTests:
         return _wald(self.model, constraint)
 
     def _construct_constraints(
-        self, 
-        hypothesis: ConstraintFormula | None = None, 
+        self,
+        hypothesis: ConstraintFormula | None = None,
         null: ModelFormula | None = None,
         constraint: ConstraintEquation | None = None,
-        X: DesignFrame | None = None
+        X: DesignFrame | None = None,
     ) -> ConstraintEquation:
-        which_args = [
-            hypothesis is not None,
-            null is not None,
-            constraint is not None
-        ]
+        which_args = [hypothesis is not None, null is not None, constraint is not None]
         if sum(which_args) != 1:
             raise ValueError(
-               "Exactly one of hypothesis, null, or constraint must be supplied."
+                "Exactly one of hypothesis, null, or constraint must be supplied."
             )
         if constraint is not None:
             if X is not None:
@@ -433,8 +424,7 @@ class HypothesisTests:
                 )
             assert self.model.X_names is not None
             constraint = ConstraintEquation.from_constraint_formula(
-                hypothesis, 
-                names=self.model.X_names
+                hypothesis, names=self.model.X_names
             )
         if null is not None:
             if X is None:
@@ -443,9 +433,7 @@ class HypothesisTests:
                     " constraint equations."
                 )
             constraint = ConstraintEquation.from_null_model_formula(
-                model=self.model,
-                formula=null,
-                X=X
+                model=self.model, formula=null, X=X
             )
         assert constraint is not None
         return constraint

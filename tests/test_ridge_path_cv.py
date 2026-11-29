@@ -8,7 +8,7 @@ from glm.glm import GLM
 from glm.ridge import (
     RidgePath,
     RidgePathCV,
-    cv_encoding_spec,
+    fold_encodings,
     fold_frequency_weights,
 )
 
@@ -292,19 +292,14 @@ def test_fold_encodings_ignore_held_out_rows(
     # unseen levels, leaves the encoding it learns unchanged.
     frequency, _ = weights
     folds = fold_frequency_weights(frequency, N_FOLDS, np.random.default_rng(154))
-    response = rare_df["y"].to_numpy()
     held_out_whole = (folds[0] > 0) & (frequency - folds[0] == 0)
     assert np.any(held_out_whole)
     changed = rare_df.copy()
     changed.loc[held_out_whole, "x1"] = 1000.0
     changed.loc[held_out_whole, "x2"] = -1000.0
     changed.loc[held_out_whole, "g"] = "new"
-    original_fold = cv_encoding_spec(
-        rare_df, STATEFUL_FORMULA, response, frequency, folds
-    ).folds[0]
-    changed_fold = cv_encoding_spec(
-        changed, STATEFUL_FORMULA, response, frequency, folds
-    ).folds[0]
+    original_fold = fold_encodings(rare_df, STATEFUL_FORMULA, frequency, folds)[0]
+    changed_fold = fold_encodings(changed, STATEFUL_FORMULA, frequency, folds)[0]
     assert original_fold.X_spec is not None and changed_fold.X_spec is not None
     assert original_fold.X_spec.column_names == changed_fold.X_spec.column_names
     np.testing.assert_array_equal(
@@ -317,10 +312,7 @@ def test_fold_encoding_weights_partition_the_observations(
 ) -> None:
     frequency, _ = weights
     folds = fold_frequency_weights(frequency, N_FOLDS, np.random.default_rng(154))
-    encoding = cv_encoding_spec(
-        rare_df, STATEFUL_FORMULA, rare_df["y"].to_numpy(), frequency, folds
-    )
-    for fold in encoding.folds:
+    for fold in fold_encodings(rare_df, STATEFUL_FORMULA, frequency, folds):
         np.testing.assert_array_equal(
             fold.training_frequency_weights + fold.held_out_frequency_weights,
             frequency,

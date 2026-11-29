@@ -13,9 +13,11 @@ from glm.types import (
     ResponseVector,
     FrequencyWeights,
     PrecisionWeights,
+    RowSeries,
     SimulatedResponses,
 )
-from glm.utils import check_weights, default_X_names
+from glm.encoding import EncodedData
+from glm.utils import default_X_names
 
 
 def coefficient_table(models: Sequence[GLM]) -> CoefficientTable:
@@ -78,14 +80,14 @@ class Simulation:
         self,
         X: DesignMatrix | DesignFrame,
         n_sim: int = 100,
-        offset: Offset | None = None,
-        precision_weights: PrecisionWeights | None = None,
+        offset: Offset | RowSeries | None = None,
+        precision_weights: PrecisionWeights | RowSeries | None = None,
     ) -> SimulatedResponses:
         """Sample points from the conditional distribution y | X.
 
-        A fitted GLM model determines conditional distributions y | X.  Given a
-        matrix of predictors, this method samples y from each conditional
-        distribution.
+        A fitted GLM model determines conditional distributions y | X. Given an
+        array or data frame of predictors, this method samples y from each
+        conditional distribution.
 
         Parameters
         ----------
@@ -97,11 +99,11 @@ class Simulation:
             The number of times to sample from the conditional distributions
             y | X.
 
-        offset: array, shape (n_samples, )
+        offset: array or pd.Series, shape (n_samples, )
             Offsets to use in the predictions feeding into the conditional
             distributions.
 
-        precision_weights: array, shape (n_samples, )
+        precision_weights: array or pd.Series, shape (n_samples, )
             How much more precise each response is than a single observation's,
             as for GLM.fit. Each sampled response is the average of that many
             draws, e.g. a proportion of successes in that many trials. Discrete
@@ -115,14 +117,22 @@ class Simulation:
             so iterating over simulations yields one replicate at a time.
         """
         self._check_n_sim(n_sim)
-        # predict checks that X has the right type for the model.
-        μ = self.glm.predict(X, offset=offset)
-        if precision_weights is not None:
-            precision_weights = check_weights("precision_weights", μ, precision_weights)
-        simulations = np.empty(shape=(n_sim, X.shape[0]))
+        # design_matrix checks that X has the right type for the model.
+        data = EncodedData.from_inputs(
+            X,
+            self.glm.design_matrix(X),
+            offset=offset,
+            precision_weights=precision_weights,
+        )
+        return self._sample(data, n_sim)
+
+    def _sample(self, data: EncodedData, n_sim: int) -> SimulatedResponses:
+        """Sample n_sim response vectors for encoded data."""
+        μ = self.glm._mean(data)
+        simulations = np.empty(shape=(n_sim, data.n_rows))
         for i in range(n_sim):
             simulations[i, :] = self.glm.family.sample(
-                μ, self.glm.dispersion_, precision_weights
+                μ, self.glm.dispersion_, data.precision_weights
             )
         return simulations
 
@@ -130,8 +140,8 @@ class Simulation:
         self,
         X: DesignMatrix | DesignFrame,
         n_sim: int = 100,
-        offset: Offset | None = None,
-        precision_weights: PrecisionWeights | None = None,
+        offset: Offset | RowSeries | None = None,
+        precision_weights: PrecisionWeights | RowSeries | None = None,
         validate_intercept: bool = True,
     ) -> list[GLM]:
         """Fit models to parametric bootstrap samples.
@@ -159,11 +169,11 @@ class Simulation:
             The number of times to sample from the conditional distributions
             y | X.
 
-        offset: array, shape (n_samples, )
+        offset: array or pd.Series, shape (n_samples, )
             Offsets to use in predictions feeding into the conditional
             distributions.
 
-        precision_weights: array, shape (n_samples, )
+        precision_weights: array or pd.Series, shape (n_samples, )
             How much more precise each response is, as for GLM.fit. Each
             simulated response is the average of that many draws, e.g. a
             proportion of successes in that many trials, and each replicate is
@@ -188,9 +198,13 @@ class Simulation:
                 "frequency weights. Use the non-parametric bootstrap, which "
                 "resamples the observations they stand for."
             )
-        fit_inputs.check(
-            offset, frequency_weights=None, precision_weights=precision_weights
+        data = EncodedData.from_inputs(
+            X,
+            self.glm.design_matrix(X),
+            offset=offset,
+            precision_weights=precision_weights,
         )
+        fit_inputs.check(data)
         if (
             isinstance(self.glm.family, Bernoulli)
             and not fit_inputs.has_precision_weights
@@ -201,16 +215,13 @@ class Simulation:
                 "simulate them, pass their numbers of trials as precision_weights, "
                 "both to GLM.fit and here."
             )
-        design = self.glm.design_matrix(X)
-        simulations = self.sample(
-            X, n_sim, offset=offset, precision_weights=precision_weights
-        )
+        simulations = self._sample(data, n_sim)
         return [
             self._fit_replicate(
-                design,
+                data.design,
                 simulations[i, :],
-                offset=offset,
-                precision_weights=precision_weights,
+                offset=data.offset,
+                precision_weights=data.precision_weights,
                 validate_intercept=validate_intercept,
             )
             for i in range(n_sim)
@@ -221,9 +232,9 @@ class Simulation:
         X: DesignMatrix | DesignFrame,
         y: ResponseVector | None = None,
         n_sim: int = 100,
-        offset: Offset | None = None,
-        frequency_weights: FrequencyWeights | None = None,
-        precision_weights: PrecisionWeights | None = None,
+        offset: Offset | RowSeries | None = None,
+        frequency_weights: FrequencyWeights | RowSeries | None = None,
+        precision_weights: PrecisionWeights | RowSeries | None = None,
         validate_intercept: bool = True,
     ) -> list[GLM]:
         """Fit models to non-parametric bootstrap samples.
@@ -254,16 +265,16 @@ class Simulation:
         n_sim: positive integer
             The number of times to resample the data.
 
-        offset: array, shape (n_samples, )
+        offset: array or pd.Series, shape (n_samples, )
             Offsets to use in predictions feeding into the conditional
             distributions.
 
-        frequency_weights: array, shape (n_samples, )
+        frequency_weights: array or pd.Series, shape (n_samples, )
             How many identical observations each row stands for, as for
             GLM.fit. Each observation is resampled separately, so they must be
             whole numbers.
 
-        precision_weights: array, shape (n_samples, )
+        precision_weights: array or pd.Series, shape (n_samples, )
             How much more precise each row's response is, as for GLM.fit. A
             precision-weighted row is one observation, of an average or
             proportion, so it is resampled whole, keeping its weight.
@@ -280,17 +291,25 @@ class Simulation:
             The list of fit models.
         """
         self._check_n_sim(n_sim)
-        self._fit_inputs().check(offset, frequency_weights, precision_weights)
         # Encode a formula model's data once, with the specs learned when
         # fitting the original model. Re-learning them on each resample could
-        # drop a rare category's column, or change the reference level of a
-        # categorical, or the learned parameters of a stateful transform such as
-        # center(x), so that replicates would estimate different quantities.
-        design = self.glm.design_matrix(X)
-        response = self.glm.response_vector(X, y)
-        frequency_weights = check_weights(
-            "frequency_weights", response, frequency_weights
+        # result in a different coefficient set, or coefficients that silently
+        # estimate different quantities. For example, a replicate could:
+        #   - drop a rare category's column, 
+        #   - change the reference level of a categorical, 
+        #   - change  the learned parameters of a stateful transform such as center(x)
+        # In the first case, the coefficient set is reduced, in the second and
+        # third, the learned coefficients estimate different things.
+        data = EncodedData.from_inputs(
+            X,
+            self.glm.design_matrix(X),
+            self.glm.response_vector(X, y),
+            offset=offset,
+            frequency_weights=frequency_weights,
+            precision_weights=precision_weights,
         )
+        self._fit_inputs().check(data)
+        frequency_weights = data.frequency_weights_or_ones()
         if not np.all(frequency_weights == np.round(frequency_weights)):
             raise ValueError(
                 "frequency_weights must be whole numbers to resample the "
@@ -303,17 +322,15 @@ class Simulation:
             # How many times each row's observations are drawn.
             counts = np.random.multinomial(n_observations, probabilities)
             idxs = np.flatnonzero(counts)
-            self._check_estimable(design[idxs])
-            # Per-row arrays must be resampled with the same indices as X.
+            replicate = data.take(idxs)
+            self._check_estimable(replicate.design)
             models.append(
                 self._fit_replicate(
-                    design[idxs],
-                    response[idxs],
-                    offset=None if offset is None else offset[idxs],
+                    replicate.design,
+                    replicate.required_response(),
+                    offset=replicate.offset,
                     frequency_weights=counts[idxs].astype(np.float64),
-                    precision_weights=(
-                        None if precision_weights is None else precision_weights[idxs]
-                    ),
+                    precision_weights=replicate.precision_weights,
                     validate_intercept=validate_intercept,
                 )
             )
@@ -376,7 +393,7 @@ class Simulation:
             precision_weights=precision_weights,
             validate_intercept=validate_intercept,
         )
-        model._copy_formula(self.glm)
+        model._copy_encoding(self.glm)
         return model
 
     def _check_n_sim(self, n_sim: object) -> None:

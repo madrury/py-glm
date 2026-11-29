@@ -7,7 +7,7 @@ from typing import Self
 import numpy as np
 import pandas as pd
 
-from glm.encoding import encode_design, learn_formula
+from glm.encoding import EncodedData, encode_design, learn_formula
 from glm.families import ExponentialFamily, _generator
 from glm.glm import GLM, NON_FINITE_ESTIMATES_MESSAGE
 from glm.simulation import coefficient_table
@@ -33,6 +33,7 @@ from glm.types import (
     PrecisionWeights,
     ResponseVector,
     RowIndices,
+    RowSeries,
     Standardization,
     TermColumns,
     WorkingWeights,
@@ -41,7 +42,6 @@ from glm.utils import (
     check_alphas,
     check_integer_at_least,
     check_standardization,
-    check_weights,
     has_intercept_column,
 )
 
@@ -134,9 +134,9 @@ class RidgePath:
         *,
         X_names: list[str] | None = None,
         y_name: str | None = None,
-        offset: Offset | None = None,
-        frequency_weights: FrequencyWeights | None = None,
-        precision_weights: PrecisionWeights | None = None,
+        offset: Offset | RowSeries | None = None,
+        frequency_weights: FrequencyWeights | RowSeries | None = None,
+        precision_weights: PrecisionWeights | RowSeries | None = None,
         alphas: Sequence[float] | None = None,
         n_alphas: int = 100,
         max_iter: int = 100,
@@ -162,28 +162,34 @@ class RidgePath:
         # We construct a template GLM to help encode the data, so the value of
         # alpha for this template does not matter as long as its not zero.
         template = GLM(self.family, alpha=1.0, standardize=self.standardize)
-        design, response = template._prepare_data(X, y, formula, X_names, y_name)
-        frequency_weights = check_weights(
-            "frequency_weights", response, frequency_weights
+        data = template._encode_training_data(
+            X,
+            y,
+            formula,
+            X_names=X_names,
+            y_name=y_name,
+            offset=offset,
+            frequency_weights=frequency_weights,
+            precision_weights=precision_weights,
         )
-        precision_weights = check_weights(
-            "precision_weights", response, precision_weights
-        )
-        deviance_weights: DevianceWeights = frequency_weights * precision_weights
+        design = data.design
+        deviance_weights = data.deviance_weights()
         has_intercept = has_intercept_column(design)
 
         # Learn the standardization once from this path's training data.
         # Every model on the path, the default grid calculation, and the
         # effective degrees of freedom calculation of this grid, all use this
         # one standardizer.
-        standardizer = Standardizer(self.standardize).fit(design, frequency_weights)
+        standardizer = Standardizer(self.standardize).fit(
+            design, data.frequency_weights_or_ones()
+        )
         standardized_design = standardizer.transform(design)
         grid: AlphaGrid
         if alphas is None:
             grid = default_alphas(
                 self.family,
                 standardized_design,
-                response,
+                data.required_response(),
                 deviance_weights=deviance_weights,
                 has_intercept=has_intercept,
                 n_alphas=n_alphas,
@@ -195,32 +201,20 @@ class RidgePath:
         models: list[GLM] = []
         warm_start: CoefficientVector | None = None
         for alpha in grid:
-            # We fit each model in the path to the already encoded data,
-            #
-            # Note: we don't supply a formula herewhen constructing the object.
-            # After fitting we manually inject the correct formula and specs so
-            # that prediction on a new dataset can encode data correctly.
+            # We fit each model in the path to the already encoded data, so no
+            # formula is learned again. Instead each model gets the template's
+            # formula, specs and names, so that it can encode new data, such
+            # as in predict, exactly as the training data was.
             model = GLM(self.family, alpha=float(alpha), standardize=self.standardize)
-            model._prepare_data(
-                design,
-                response,
-                formula=None,
-                X_names=template.X_names,
-                y_name=template.y_name,
-            )
+            model._copy_encoding(template)
             model._fit(
-                design,
-                response,
+                data,
                 warm_start=warm_start,
-                offset=offset,
-                frequency_weights=frequency_weights,
-                precision_weights=precision_weights,
                 max_iter=max_iter,
                 tol=tol,
                 validate_intercept=validate_intercept,
                 standardizer=standardizer,
             )
-            model._copy_formula(template)
             models.append(model)
             warm_start = model.coef_
 
@@ -236,7 +230,7 @@ class RidgePath:
             grid,
             design,
             standardized_design,
-            np.zeros(design.shape[0]) if offset is None else offset,
+            data.offset_or_zeros(),
             deviance_weights,
             has_intercept,
         )
@@ -301,7 +295,7 @@ class RidgePathCV:
     unit of weight counts equally (rather than each fold).
 
     Each fold learns its own formula encoding, from its training data alone,
-    before any model is fit (see cv_encoding_spec). This has a couple of
+    before any model is fit (see fold_encodings). This has a couple of
     consequences:
 
     For categorical variables, this means that a level of a categorical variable
@@ -397,9 +391,9 @@ class RidgePathCV:
         *,
         X_names: list[str] | None = None,
         y_name: str | None = None,
-        offset: Offset | None = None,
-        frequency_weights: FrequencyWeights | None = None,
-        precision_weights: PrecisionWeights | None = None,
+        offset: Offset | RowSeries | None = None,
+        frequency_weights: FrequencyWeights | RowSeries | None = None,
+        precision_weights: PrecisionWeights | RowSeries | None = None,
         alphas: Sequence[float] | None = None,
         n_alphas: int = 100,
         max_iter: int = 100,
@@ -424,7 +418,7 @@ class RidgePathCV:
             The number of penalty strengths in the default grid. Ignored when
             alphas are supplied.
 
-        frequency_weights: array, shape (n_samples, )
+        frequency_weights: array or pd.Series, shape (n_samples, )
             How many identical observations each row stands for, as for
             GLM.fit. Each individual observation is assigned a fold separately
             (i.e. a single row representing 3 observations may be partitioned
@@ -466,16 +460,23 @@ class RidgePathCV:
         assert path.alphas_ is not None and path.models_ is not None
         grid = path.alphas_
         # Any model in the path would work here, we're just pulling out the
-        # response vector, and they're all the same.
-        response = path.models_[0].response_vector(X, y)
-        frequency_weights = check_weights(
-            "frequency_weights", response, frequency_weights
+        # response vector, offsets, and weights, and they're all the same.
+        full_model = path.models_[0]
+        # The design here is encoded with specs learned from all the data,
+        # held-out rows included. It's only for checking the vectors against:
+        # the folds never use it, as they encode with their own specs.
+        data = EncodedData.from_inputs(
+            X,
+            full_model.design_matrix(X),
+            full_model.response_vector(X, y),
+            offset=offset,
+            frequency_weights=frequency_weights,
+            precision_weights=precision_weights,
         )
-        precision_weights = check_weights(
-            "precision_weights", response, precision_weights
-        )
-        if offset is None:
-            offset = np.zeros(response.shape[0])
+        response = data.required_response()
+        offset = data.offset_or_zeros()
+        frequency_weights = data.frequency_weights_or_ones()
+        precision_weights = data.precision_weights_or_ones()
 
         # Rows with zero precision weight do not influence the fit, so dealing
         # their observations to folds would only unbalance them. They stay in
@@ -489,8 +490,8 @@ class RidgePathCV:
         # Plan the cross validation fits:
         # We record what each fold trains on and holds out, and learn its
         # encoding from its training rows alone. No models are fit here, we
-        # return a data object encapsulating the computation to be done.
-        encoding = cv_encoding_spec(X, formula, response, frequency_weights, folds)
+        # return data objects encapsulating the computation to be done.
+        fold_plans = fold_encodings(X, formula, frequency_weights, folds)
 
         # Execute the cross validation fits:
         # Fit each fold's full alpha path, and score it on the observations it
@@ -499,7 +500,7 @@ class RidgePathCV:
         # fold's design matrices only live for its own iteration.
         fold_weights = np.empty(self.n_folds)
         fold_deviances = np.empty((self.n_folds, len(grid)))
-        for k, fold in enumerate(encoding.folds):
+        for k, fold in enumerate(fold_plans):
             training_rows = fold.training_rows()
             held_out_rows = fold.held_out_rows()
             held_out_weights: DevianceWeights = (
@@ -509,7 +510,7 @@ class RidgePathCV:
             fold_weights[k] = np.sum(held_out_weights)
             fold_path = RidgePath(self.family, standardize=self.standardize).fit(
                 fold.training_design(X),
-                encoding.response[training_rows],
+                response[training_rows],
                 offset=offset[training_rows],
                 frequency_weights=fold.training_frequency_weights[training_rows],
                 precision_weights=precision_weights[training_rows],
@@ -523,7 +524,7 @@ class RidgePathCV:
             for j, model in enumerate(fold_path.models_):
                 μ = model.predict(held_out_design, offset=offset[held_out_rows])
                 deviance = self.family.deviance(
-                    encoding.response[held_out_rows], μ, held_out_weights
+                    response[held_out_rows], μ, held_out_weights
                 )
                 fold_deviances[k, j] = deviance / fold_weights[k]
 
@@ -555,16 +556,16 @@ class RidgePathCV:
 
 @dataclass(frozen=True)
 class FoldEncoding:
-    """Encapsulates what a single cross-validation fold trains on and holds out,
-    and how it encodes its data.
+    """Encapsulates instructions for constructing the training and testing data
+    for a single cross validation fold.
 
     A row is absent from the fold's training data, or from its held-out data,
-    when its frequency weight there is zero, so the weights alone describe the
+    when its frequency weight there is zero; so the weights alone describe the
     row set of a fold.
 
-    We note: the absent rows must still be removed from the training data before
-    learning the encoding: formulaic learns categorical levels and transform
-    state from every row it is given, whatever the row's weight.
+    Note: the absent rows must still be removed from the training data before
+    learning any formula encoding: formulaic learns categorical levels and
+    transform state from every row it is given, whatever the row's weight.
 
     Attributes
     ----------
@@ -621,31 +622,12 @@ class FoldEncoding:
         return encode_design(self.X_spec, X.iloc[rows])
 
 
-@dataclass(frozen=True)
-class CVEncodingSpec:
-    """Everything a cross-validation needs to encode each of its folds' data.
-
-    Attributes
-    ----------
-    response: array, shape (n_samples, )
-        The response of every row, encoded once from the full data.
-
-    folds: list of FoldEncoding
-        What each fold trains on and holds out, and a specification of its data
-        encoding.
-    """
-
-    response: ResponseVector
-    folds: list[FoldEncoding]
-
-
-def cv_encoding_spec(
+def fold_encodings(
     X: DesignMatrix | DesignFrame,
     formula: ModelFormula | None,
-    response: ResponseVector,
     frequency_weights: FrequencyWeights,
     held_out_frequency_weights: FoldFrequencyWeights,
-) -> CVEncodingSpec:
+) -> list[FoldEncoding]:
     """Plan a cross-validation's encodings: each fold's training and held-out
     weights, and the design specs learned from its training rows alone.
 
@@ -657,9 +639,6 @@ def cv_encoding_spec(
     formula: str or None
         The model's formula, or None when X is already a design matrix.
 
-    response: array, shape (n_samples, )
-        The response of every row.
-
     frequency_weights: array, shape (n_samples, )
         How many observations each row stands for.
 
@@ -669,8 +648,8 @@ def cv_encoding_spec(
 
     Returns
     -------
-    encoding: CVEncodingSpec
-        The plan for every fold.
+    folds: list of FoldEncoding
+        The plan for each fold, in order.
     """
     folds: list[FoldEncoding] = []
     for held_out_weights in held_out_frequency_weights:
@@ -678,6 +657,8 @@ def cv_encoding_spec(
         X_spec: DesignSpec | None = None
         if formula:
             assert isinstance(X, pd.DataFrame)
+            # As noted in the FoldEncoding documentation, we need to remove the
+            # rows of weight zero before calling learn_formula.
             training_frame = X.iloc[np.flatnonzero(training_weights > 0)]
             # Every model on a ridge path is penalized. The encoded matrices
             # are discarded: the plan keeps only the learned specs.
@@ -685,7 +666,7 @@ def cv_encoding_spec(
                 formula, training_frame, penalized=True
             ).rhs.model_spec
         folds.append(FoldEncoding(training_weights, held_out_weights, X_spec))
-    return CVEncodingSpec(response, folds)
+    return folds
 
 
 def fold_frequency_weights(
