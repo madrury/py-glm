@@ -1,7 +1,7 @@
 import pytest
 
 from glm.types import ConstraintFormula
-from glm.utils import check_constraint_formula
+from glm.constraints import check_constraint_formula
 
 # Formulas that chain "=" within a single constraint, which formulaic would
 # silently misread.
