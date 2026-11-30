@@ -295,8 +295,8 @@ class Simulation:
         # fitting the original model. Re-learning them on each resample could
         # result in a different coefficient set, or coefficients that silently
         # estimate different quantities. For example, a replicate could:
-        #   - drop a rare category's column, 
-        #   - change the reference level of a categorical, 
+        #   - drop a rare category's column,
+        #   - change the reference level of a categorical,
         #   - change  the learned parameters of a stateful transform such as center(x)
         # In the first case, the coefficient set is reduced, in the second and
         # third, the learned coefficients estimate different things.

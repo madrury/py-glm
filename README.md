@@ -296,6 +296,14 @@ both of its coefficients are zero:
 formula_model.tests.wald("C(region)[T.south] = 0, C(region)[T.west] = 0").summary()
 ```
 
+A term of the formula with several coefficients, such as a categorical variable
+or a spline, can be set to zero as a whole, meaning all of its coefficients are
+zero. So this is the same test:
+
+```python
+formula_model.tests.wald("C(region) = 0").summary()
+```
+
 ```
 Wald Test
   Null Hypothesis: C(region)[T.south] = 0, C(region)[T.west] = 0

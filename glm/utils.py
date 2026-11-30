@@ -107,7 +107,21 @@ def check_alphas(alphas: Sequence[float] | None, n_alphas: int) -> None:
 
 
 def check_constraint_formula(formula: ConstraintFormula) -> None:
-    tokens = tokenize(formula)
+    """Raise for constraint formula syntax that formulaic handles badly.
+
+    - Chained equals signs, as in 'x = y = z': formulaic silently builds the
+      wrong constraint.
+    - An unquoted ':', as in 'C(g)[T.b]:x = 0': formulaic's constraint grammar
+      has no ':' operator, so it raises an unhelpful syntax error. Names with a
+      ':', such as interaction coefficients and terms, need backticks.
+    """
+    tokens = list(tokenize(formula))
+    if any(t.kind is Token.Kind.OPERATOR and t.token == ":" for t in tokens):
+        raise ValueError(
+            f"Constraint formula {formula!r} has an unquoted ':'. Quote "
+            f"interaction terms and coefficients with backticks in constraint "
+            f"equations, as in '`C(g):x` = 0'."
+        )
     ts: list[str] = []
     for t in tokens:
         if t.kind is Token.Kind.OPERATOR and t.token in {",", "="}:

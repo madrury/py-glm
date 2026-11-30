@@ -3,6 +3,8 @@ linear models.
 """
 
 from __future__ import annotations
+from bisect import bisect_left
+from collections.abc import Iterator, Mapping
 from typing import cast, TYPE_CHECKING
 import numpy as np
 import scipy.linalg as linalg
@@ -10,6 +12,9 @@ import scipy.linalg as linalg
 import warnings
 from typing import Self
 from dataclasses import dataclass
+from formulaic.parser.algos.tokenize import tokenize
+from formulaic.parser.types import Term, Token
+from formulaic.utils.code import format_expr
 from formulaic.utils.constraints import LinearConstraints
 
 from glm.families import TestDistribution
@@ -81,40 +86,61 @@ class ConstraintEquation:
         return cls(C, c, f"Cβ = c, C of shape {C.shape}")
 
     @classmethod
-    def from_constraint_formula(
-        cls, formula: ConstraintFormula, names: list[str]
-    ) -> Self:
+    def from_constraint_formula(cls, formula: ConstraintFormula, model: GLM) -> Self:
         """Construct a ConstraintEquation from a formula listing explicit
-        constraint equations.
+        constraint equations on a model's coefficients.
 
         Valid examples:
-            from_constraint_formula('x1 = x2, x2 = x3', names=model.X_names)
-            from_constraint_formula('x1 = 0, x2 = 0', names=model.X_names)
-            from_constraint_formula('x1, x2', names=model.X_names)
-            from_constraint_formula('C(x)[T.a] = 0', names=model.X_names)
-            from_constraint_formula('cs(x, df=3)[1] = 0', names=model.X_names)
+            from_constraint_formula('x1 = x2, x2 = x3', model)
+            from_constraint_formula('x1 = 0, x2 = 0', model)
+            from_constraint_formula('x1, x2', model)
+            from_constraint_formula('C(x)[T.a] = 0', model)
+            from_constraint_formula('cs(x, df=3)[1] = 0', model)
 
-        Invalid Examples:
-            from_constraint_formula('x1 = x2 = x3', names=model.X_names)
-            from_constraint_formula('x1 = x2 = 0', names=model.X_names)
+        For a model fit with a formula, a term of the model with several
+        coefficients may stand alone in a constraint, set to zero, to say that
+        all of its coefficients are zero:
+            from_constraint_formula('C(x) = 0', model)
+            from_constraint_formula('C(x)', model)
+            from_constraint_formula('cs(x, df=3) = 0, x2 = 0', model)
+
+        An interaction term must be quoted with backticks, as in
+        '`C(x):x2` = 0'. Testing a term that is part of an interaction the
+        model keeps, such as testing C(x) = 0 when the model has C(x):x2, warns:
+        that hypothesis depends on how the variables are coded.
+
+        Invalid examples:
+            from_constraint_formula('x1 = x2 = x3', model)
+            from_constraint_formula('x1 = x2 = 0', model)
+            from_constraint_formula('C(x) = 1', model)
+            from_constraint_formula('C(x) + x1 = 0', model)
 
         Parameters
         ----------
         formula: ConstraintFormula
             Formula listing the linear constraints.
 
-        names: list[str]
-            Full list of design column names for model, in order the model
-            expects them. Enumerates all terms that may appear in the constraint
-            formulas.
+        model: GLM
+            The fit model whose coefficients are being constrained. Its
+            coefficient names, and its formula's terms (if it has any), may
+            appear in the constraint formula.
         """
+        if model.X_names is None:
+            raise ValueError("Constraint formulas require a fit model.")
+        names = model.X_names
         check_constraint_formula(formula)
+        expanded = _expand_terms(formula, model)
         try:
-            lc = LinearConstraints.from_spec(formula, variable_names=names)
+            lc = LinearConstraints.from_spec(expanded, variable_names=names)
         except KeyError as e:
+            terms = list(_ExpandableTerms(model))
+            listed_terms = (
+                f" Its terms with several coefficients are {terms}." if terms else ""
+            )
             raise ValueError(
                 f"Constraint formula {formula!r} names {e.args[0]!r}, which is"
                 f" not a coefficient of the model. The coefficients are {names}."
+                + listed_terms
             ) from e
         return cls(lc.constraint_matrix, lc.constraint_values, formula)
 
@@ -130,10 +156,7 @@ class ConstraintEquation:
             ConstraintEquation.from_null_model_formula(model, 'y ~ x1', X)
 
         In the example, the null hypothesis being asserted is equivalent to:
-            ConstraintEquation.from_constraint_formula(
-                'x2 = 0, x3 = 0',
-                names=model.X_names
-            )
+            ConstraintEquation.from_constraint_formula('x2 = 0, x3 = 0', model)
 
         but more sophisticated uses are possible, for example:
             model = GLM(family=Gaussian()).fit(
@@ -215,6 +238,235 @@ class ConstraintEquation:
 
     def meets(self, β: CoefficientVector) -> bool:
         return np.allclose(self.C @ β, self.c)
+
+
+@dataclass(frozen=True)
+class _ExpandableTerm:
+    """The value type stored in the mapping type _ExpandableTerms.
+
+    This type represents a term (summand) in a model formula that expands into
+    multiple columns in a design matrix. Examples are:
+
+    - A categorical term like C(g) expands into one column per level (with
+    one possibly left out).
+    - A spline term like cs(x, df=3) expands into one column per basis function.
+    - An interaction term like C(g):cs(x, df=3) expands into one column per pair
+    of level and basis function.
+    """
+
+    term: Term
+    columns: list[str]
+
+
+class _ExpandableTerms(Mapping[str, _ExpandableTerm]):
+    """A mapping type container that keys off a generic string representation of
+    a model formula term and returns the associated _ExpandableTerm object if
+    one exists, otherwise raises a KeyError.
+
+    The lookup is generic over possible representations of the same term. So
+    keying off any of cs(x, df=3), cs(x,df=3), cs(x, df = 3), etc all lookup the
+    same value. The same is true of interactions, C(g):x and x:C(g) both lookup
+    the same value.
+
+    A model fit without a formula has no terms, so this is empty.
+    """
+
+    def __init__(self, model: GLM) -> None:
+        # Internal dict:
+        # Keys off the set of a term's factors (see _key), so that lookups don't
+        # depend on how the factors are represented as strings, or the order of
+        # the factors in the term.
+        self._terms: dict[frozenset[str], _ExpandableTerm] = {}
+        if model.X_spec is None or model.X_names is None:
+            return
+        for term, columns in model.X_spec.term_slices.items():
+            names = model.X_names[columns]
+            # A term with one column of its own name, such as x, is already a
+            # coefficient name, so it needs no expanding.
+            if names != [str(term)]:
+                self._terms[self._key(str(term))] = _ExpandableTerm(term, names)
+
+    def __getitem__(self, expression: str) -> _ExpandableTerm:
+        return self._terms[self._key(expression)]
+
+    def __iter__(self) -> Iterator[str]:
+        return (str(t.term) for t in self._terms.values())
+
+    def __len__(self) -> int:
+        return len(self._terms)
+
+    def first_term_mentioned_in(self, tokens: list[Token]) -> _ExpandableTerm | None:
+        """The first term whose name appears among a constraint equation's
+        tokens, if any. Only name and python tokens can be terms; operators and
+        values can't."""
+        for token in tokens:
+            if (
+                token.kind in (Token.Kind.NAME, Token.Kind.PYTHON)
+                and token.token in self
+            ):
+                return self[token.token]
+        return None
+
+    @staticmethod
+    def _key(expression: str) -> frozenset[str]:
+        """The unordered, normalized names of a term's factors. An interaction
+        has several, e.g. C(g):x has factors C(g) and x, x:C(g) has the same
+        factors up to ordering."""
+        return frozenset(_canonical(factor) for factor in expression.split(":"))
+
+
+def _canonical(expression: str) -> str:
+    """Return a canonical form for an expression in a model formula. For
+    example: 'cs(x,df=3)' canonizes to 'cs(x, df=3)'. When comparing model
+    terms (represented as strings), we can safely compare canonical forms for
+    equality.
+    """
+    try:
+        return str(format_expr(expression))
+    except SyntaxError:
+        # Not a Python expression, so not a term formulaic could name.
+        return expression
+
+
+def _expand_terms(formula: ConstraintFormula, model: GLM) -> ConstraintFormula:
+    """Rewrite each constraint equation that sets a term to zero as one
+    constraint equation per coefficient of the term. For example rewrite the
+    shorthand 'C(g) = 0', which sets the term C(g) to zero, as '`C(g)[T.b]` = 0,
+    `C(g)[T.c]` = 0' (assuming that g has levels a, b, c, with level a the
+    baseline).
+
+    Each such constraint equation must name one and only one formula term,
+    optionally followed by '= 0': any other use raises, as it has no unique
+    meaning.
+
+    Constraining a term that is a factor of an interaction the model keeps warns
+    about marginality.
+    """
+    # Step 1:
+    # Collect the model's terms that expand into several coefficients, such as
+    # categorical variables, splines and interactions, along with the
+    # coefficients each expands into. A model without any has nothing to
+    # expand.
+    expandable_terms = _ExpandableTerms(model)
+    if not expandable_terms:
+        return formula
+
+    # Step 2:
+    # Tokenize the formula. Find the top level commas that split the formula
+    # into the individual constraint equations, find their positions in the
+    # original formula, and split the formula at those positions into the
+    # individual constraint equations.
+    formula_tokens = list(tokenize(formula))
+    # The constraints are separated by top level commas, which the tokenizer
+    # tells apart from commas inside names and function calls.
+    comma_positions = [
+        _position(t)
+        for t in formula_tokens
+        if t.kind is Token.Kind.OPERATOR and t.token == ","
+    ]
+    bounds = [-1, *comma_positions, len(formula)]
+    # formula[a] is the literal comma, so slicing formula[a + 1 : b] gets the
+    # constraint equation.
+    constraints = [formula[a + 1 : b] for a, b in zip(bounds, bounds[1:])]
+
+    # Step 3:
+    # Gather together the tokens comprising each individual constraint equation.
+    constraint_tokens: list[list[Token]] = [[] for _ in constraints]
+    for t in formula_tokens:
+        if t.kind is Token.Kind.OPERATOR and t.token == ",":
+            continue
+        constraint_tokens[bisect_left(comma_positions, _position(t))].append(t)
+
+    # Step 4:
+    # For each constraint equation, find the expandable term it mentions, if
+    # any. An equation mentioning none needs no change. An equation mentioning
+    # one must set exactly that term to zero, as in 'C(g) = 0': raise for any
+    # other use, and otherwise replace it with one '= 0' equation for each of
+    # the term's coefficients.
+    rewritten = []
+    for text, tokens in zip(constraints, constraint_tokens):
+        term = expandable_terms.first_term_mentioned_in(tokens)
+        # No expandable term found: the constraint equation does not need
+        # modification.
+        if term is None:
+            rewritten.append(text)
+            continue
+        name = str(term.term)
+        if not _exactly_sets_single_term_to_zero(tokens):
+            raise ValueError(
+                f"The term {name!r} has several coefficients, "
+                f"{term.columns}, so it can only stand alone in a "
+                f"constraint, as '{name} = 0', meaning every associated "
+                "coefficient is zero. "
+                f"Got {text.strip()!r}. To constrain the coefficients "
+                "some other way, name the coefficients themselves."
+            )
+        _warn_if_not_marginal(term.term, model)
+        # Now we know that the constraint equation is of the proper form, and
+        # have the single expandable term named. We get the names of each of the
+        # coefficients in the expansion, and write one constraint equation for
+        # each.
+        rewritten.append(", ".join(f"`{c}` = 0" for c in term.columns))
+    return ", ".join(part.strip() for part in rewritten)
+
+
+def _position(token: Token) -> int:
+    """Where a token starts in its formula. Tokens from tokenize always have a
+    position; the type allows None only for tokens built by hand."""
+    # Since we're always calling this with a token provided by
+    # tokenize(formula), the inside of this conditional should not be reachable.
+    if token.source_start is None:
+        raise ValueError(f"The token {token.token!r} has no position in its formula.")
+    return int(token.source_start)
+
+
+def _exactly_sets_single_term_to_zero(tokens: list[Token]) -> bool:
+    """Is a constraint's token list exactly a term, optionally followed by
+    '= 0'?"""
+    if len(tokens) == 1:
+        return True
+    if len(tokens) != 3:
+        return False
+    _, equals, value = tokens
+    return (
+        equals.kind is Token.Kind.OPERATOR
+        and equals.token == "="
+        and value.kind is Token.Kind.VALUE
+        and _is_zero(value.token)
+    )
+
+
+def _is_zero(value: str) -> bool:
+    try:
+        return float(value) == 0.0
+    except ValueError:
+        return False
+
+
+def _warn_if_not_marginal(term: Term, model: GLM) -> None:
+    """Warn if a term in a constraint equation like `C(g) = 0` is part of a
+    higher order interaction term the model keeps, such as C(g):x.
+
+    In this case the test depends on how the variables are coded (i.e., the
+    origin chosen for the x coordinate). This is called the principle of
+    marginality:
+
+    https://en.wikipedia.org/wiki/Principle_of_marginality
+    """
+    assert model.X_spec is not None
+    factors = set(term.factors)
+    containing = [
+        str(other) for other in model.X_spec.term_slices if factors < set(other.factors)
+    ]
+    if containing:
+        warnings.warn(
+            f"The principle of marginality may be violated: Testing that "
+            f" {str(term)!r} has no effect, while the model keeps the terms "
+            f"{containing}, which contain it. The hypothesis depends on how "
+            f"the variables are coded, e.g. on the origin of a coordinate system, "
+            f" so it is rarely meaningful. Consider testing the "
+            f"higher order terms too, or nested models."
+        )
 
 
 @dataclass(frozen=True)
@@ -312,6 +564,14 @@ class HypothesisTests:
         model.tests.wald('x1, x2')              <- Zero right hand side inferred
         model.tests.wald('C(x)[T.a] = 0')       <- Category level `a`
         model.tests.wald('cs(x, df=3)[1] = 0')  <- One spline basis coefficient
+
+    A term of the model's formula with several coefficients, such as a
+    categorical variable or a spline, may stand alone set to zero, meaning all
+    of its coefficients are zero. Quote interaction terms with backticks:
+
+        model.tests.wald('C(x) = 0')            <- No effect of x
+        model.tests.wald('cs(x, df=3) = 0, x2 = 0')
+        model.tests.wald('`C(x):x2` = 0')       <- No interaction
 
     Shorthands that use multiple = signs in one constraint equation are not
     supported. These are invalid:
@@ -422,9 +682,8 @@ class HypothesisTests:
                     "The data X is not needed when `hypothesis` is supplied, so is"
                     " being ignored."
                 )
-            assert self.model.X_names is not None
             constraint = ConstraintEquation.from_constraint_formula(
-                hypothesis, names=self.model.X_names
+                hypothesis, self.model
             )
         if null is not None:
             if X is None:
