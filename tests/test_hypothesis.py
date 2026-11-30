@@ -393,8 +393,26 @@ def test_term_used_other_than_set_to_zero_raises(
 
 
 def test_unknown_term_raises_listing_the_terms(term_model: GLM) -> None:
-    with pytest.raises(ValueError, match=r"'C\(h\)'.*terms with several.*'C\(g\)'"):
+    with pytest.raises(
+        ValueError, match=r"'C\(h\)'.*terms that stand.*'C\(g\)'"
+    ) as error:
         term_model.tests.wald("C(h) = 0")
+    # The intercept's term, 1, isn't one: it can't be named in a constraint.
+    listed_terms = str(error.value).split("terms that stand for other coefficients")[1]
+    assert "'1'" not in listed_terms
+
+
+def test_two_level_categorical_term(poisson_frame: pd.DataFrame) -> None:
+    # A term with a single coefficient, named differently from the term.
+    frame = poisson_frame.assign(two=np.where(poisson_frame["x1"] > 0, "p", "q"))
+    model = GLM(Poisson()).fit(frame, formula="y ~ C(two) + x2")
+    result = model.tests.wald("C(two) = 0")
+    assert result.q == 1
+    assert result.statistic == pytest.approx(
+        model.tests.wald("`C(two)[T.q]` = 0").statistic, rel=1e-12
+    )
+    with pytest.raises(ValueError, match=r"expands to the coefficients \['C\(two\)"):
+        model.tests.wald("C(two) = 1")
 
 
 @pytest.fixture

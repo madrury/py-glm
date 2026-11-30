@@ -97,9 +97,10 @@ class ConstraintEquation:
             from_constraint_formula('C(x)[T.a] = 0', model)
             from_constraint_formula('cs(x, df=3)[1] = 0', model)
 
-        For a model fit with a formula, a term of the model with several
-        coefficients may stand alone in a constraint, set to zero, to say that
-        all of its coefficients are zero:
+        For a model fit with a formula, a term of the model that stands for
+        other coefficients, such as a categorical variable or a spline, may
+        stand alone in a constraint, set to zero, to say that all of its
+        coefficients are zero:
             from_constraint_formula('C(x) = 0', model)
             from_constraint_formula('C(x)', model)
             from_constraint_formula('cs(x, df=3) = 0, x2 = 0', model)
@@ -130,12 +131,19 @@ class ConstraintEquation:
         names = model.X_names
         check_constraint_formula(formula)
         expanded = _expand_terms(formula, model)
+        # formulaic raises a bare KeyError for a name that isn't one of
+        # variable_names: LinearConstraintParser.get_matrix looks each name up
+        # in a dict from the names to their unit vectors (formulaic 1.2.2,
+        # formulaic/utils/constraints.py). We re-raise it with the model's
+        # coefficient and term names.
         try:
             lc = LinearConstraints.from_spec(expanded, variable_names=names)
         except KeyError as e:
             terms = list(_ExpandableTerms(model))
             listed_terms = (
-                f" Its terms with several coefficients are {terms}." if terms else ""
+                f" Its terms that stand for other coefficients are {terms}."
+                if terms
+                else ""
             )
             raise ValueError(
                 f"Constraint formula {formula!r} names {e.args[0]!r}, which is"
@@ -281,9 +289,10 @@ class _ExpandableTerms(Mapping[str, _ExpandableTerm]):
             return
         for term, columns in model.X_spec.term_slices.items():
             names = model.X_names[columns]
+            is_expandable = names != ["Intercept"] and names != [str(term)]
             # A term with one column of its own name, such as x, is already a
             # coefficient name, so it needs no expanding.
-            if names != [str(term)]:
+            if is_expandable:
                 self._terms[self._key(str(term))] = _ExpandableTerm(term, names)
 
     def __getitem__(self, expression: str) -> _ExpandableTerm:
@@ -343,7 +352,7 @@ def _expand_terms(formula: ConstraintFormula, model: GLM) -> ConstraintFormula:
     about marginality.
     """
     # Step 1:
-    # Collect the model's terms that expand into several coefficients, such as
+    # Collect the model's terms that stand for other coefficients, such as
     # categorical variables, splines and interactions, along with the
     # coefficients each expands into. A model without any has nothing to
     # expand.
@@ -394,7 +403,7 @@ def _expand_terms(formula: ConstraintFormula, model: GLM) -> ConstraintFormula:
         name = str(term.term)
         if not _exactly_sets_single_term_to_zero(tokens):
             raise ValueError(
-                f"The term {name!r} has several coefficients, "
+                f"The term {name!r} expands to the coefficients "
                 f"{term.columns}, so it can only stand alone in a "
                 f"constraint, as '{name} = 0', meaning every associated "
                 "coefficient is zero. "
@@ -447,9 +456,11 @@ def _warn_if_not_marginal(term: Term, model: GLM) -> None:
     """Warn if a term in a constraint equation like `C(g) = 0` is part of a
     higher order interaction term the model keeps, such as C(g):x.
 
-    In this case the test depends on how the variables are coded (i.e., the
-    origin chosen for the x coordinate). This is called the principle of
-    marginality:
+    In this case the test depends on how the *other* variables in the
+    interaction are coded: C(g) = 0 then says the levels of g don't differ
+    where those variables are zero. For example, at the origin chosen for x in
+    C(g):x, or at the reference level of h in C(g):C(h). The coding of g itself
+    doesn't matter. This is called the principle of marginality:
 
     https://en.wikipedia.org/wiki/Principle_of_marginality
     """
@@ -461,11 +472,12 @@ def _warn_if_not_marginal(term: Term, model: GLM) -> None:
     if containing:
         warnings.warn(
             f"The principle of marginality may be violated: Testing that "
-            f" {str(term)!r} has no effect, while the model keeps the terms "
+            f"{str(term)!r} has no effect, while the model keeps the terms "
             f"{containing}, which contain it. The hypothesis depends on how "
-            f"the variables are coded, e.g. on the origin of a coordinate system, "
-            f" so it is rarely meaningful. Consider testing the "
-            f"higher order terms too, or nested models."
+            f"the other variables in those terms are coded, e.g. on the origin of "
+            f"a continuous variable, or the reference level of a categorical one, "
+            f"so it is rarely meaningful. Consider testing the higher order terms "
+            f"too, or nested models."
         )
 
 
@@ -565,7 +577,7 @@ class HypothesisTests:
         model.tests.wald('C(x)[T.a] = 0')       <- Category level `a`
         model.tests.wald('cs(x, df=3)[1] = 0')  <- One spline basis coefficient
 
-    A term of the model's formula with several coefficients, such as a
+    A term of the model's formula that stands for other coefficients, such as a
     categorical variable or a spline, may stand alone set to zero, meaning all
     of its coefficients are zero. Quote interaction terms with backticks:
 
