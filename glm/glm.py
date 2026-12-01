@@ -940,7 +940,7 @@ class GLM:
         """The gradient of half the deviance with respect to the coefficients,
         -Xᵗ (y - μ) dμ / V(μ), deviance weighted. This is -φ times the score,
         the gradient of the log likelihood."""
-        working_residuals = (y - μ) * self.family._score_weights(η, μ, deviance_weights)
+        working_residuals = (y - μ) * self.family.score_weights(η, μ, deviance_weights)
         return -np.sum(X * working_residuals.reshape(-1, 1), axis=0)
 
     def _information_matrix(

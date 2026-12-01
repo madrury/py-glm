@@ -3,6 +3,7 @@ from collections.abc import Callable
 import numpy as np
 import pandas as pd
 import pytest
+import statsmodels.api as sm
 
 from glm.families import Bernoulli, ExponentialFamily, Gamma, Gaussian, Poisson
 from glm.glm import GLM, has_converged
@@ -76,8 +77,6 @@ def test_bernoulli_separated_data_raises() -> None:
 
 
 def test_bernoulli_fit_and_score_with_saturated_observations() -> None:
-    import statsmodels.api as sm
-
     rng = np.random.default_rng(42)
     x = rng.normal(0.0, 15.0, size=200)
     X = np.column_stack([np.ones_like(x), x])

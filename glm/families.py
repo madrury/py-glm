@@ -79,8 +79,14 @@ class ExponentialFamily(ABC):
         model's fit. Implemented once, here, from unit_deviance.
 
     working_weights:
-        The weights W of the information matrix XᵗWX. Implemented once, here,
-        from d_inv_link and variance.
+        The weights W of the information matrix XᵗWX. Implemented here from
+        d_inv_link and variance; canonical link families override it with
+        its simplified form, which avoids 0/0 when μ reaches a boundary.
+
+    score_weights:
+        The factor multiplying y - μ in the score, the counterpart of
+        working_weights, and overridden by canonical link families the same
+        way.
 
     coefficient_test:
         The reference distribution for testing that a coefficient is zero:
@@ -234,13 +240,14 @@ class ExponentialFamily(ABC):
         )
         return working_weights
 
-    def _score_weights(
+    def score_weights(
         self,
         eta: LinearPredictor,
         mu: MeanVector,
         weights: DevianceWeights,
     ) -> WorkingWeights:
         """The factor multiplying (y - μ) in the score: weight * (dμ/dη) / V(μ).
+        The counterpart of working_weights, which gives the information matrix.
 
         Subclasses with a canonical link override this to return weights
         directly, since dμ/dη = V(μ), avoiding 0/0 when μ hits a boundary.
@@ -351,7 +358,7 @@ class Bernoulli(ExponentialFamily):
         working_weights: WorkingWeights = weights * mu * (1 - mu)
         return working_weights
 
-    def _score_weights(
+    def score_weights(
         self,
         eta: LinearPredictor,
         mu: MeanVector,
@@ -424,7 +431,7 @@ class QuasiPoisson(ExponentialFamily):
         working_weights: WorkingWeights = weights * mu
         return working_weights
 
-    def _score_weights(
+    def score_weights(
         self,
         eta: LinearPredictor,
         mu: MeanVector,
