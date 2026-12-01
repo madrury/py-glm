@@ -59,6 +59,12 @@ REGULARIZED_INFERENCE_MESSAGE = (
 )
 
 
+class ConvergenceWarning(UserWarning):
+    """Fisher scoring stopped at max_iter iterations before meeting its
+    convergence tolerance, so the estimates may not be the maximum likelihood
+    (or penalized) estimates."""
+
+
 @dataclass(frozen=True)
 class FitInputs:
     """Records which optional inputs were used at the time a model was fit. This
@@ -228,6 +234,13 @@ class GLM:
         Which optional inputs (an offset, and each kind of weights) the model
         was fit with, so that a bootstrap can check it's given the same ones.
 
+    converged_: bool
+        Whether Fisher scoring met its convergence tolerance within max_iter
+        iterations. If not, fit warns with a ConvergenceWarning.
+
+    n_iter_: integer
+        The count of Fisher scoring iterations the fit took.
+
     Notes
     -----
     Instead of supplying a `fit_intercept` argument, we have instead assumed the
@@ -257,6 +270,8 @@ class GLM:
         self.p: int | None = None
         self.information_matrix_: InformationMatrix | None = None
         self.fit_inputs_: FitInputs | None = None
+        self.converged_: bool | None = None
+        self.n_iter_: int | None = None
 
     def fit(
         self,
@@ -555,6 +570,16 @@ class GLM:
             β = active_standardizer.coef_to_original(β)
         if not np.all(np.isfinite(β)):
             raise ValueError(NON_FINITE_ESTIMATES_MESSAGE)
+        if not is_converged:
+            warnings.warn(
+                f"Fisher scoring did not converge within max_iter={max_iter} "
+                f"iterations (tol={tol}), so the estimates may be inaccurate. "
+                f"Consider a larger max_iter.",
+                ConvergenceWarning,
+                stacklevel=3,
+            )
+        self.converged_ = is_converged
+        self.n_iter_ = n_iter
         self.coef_ = β
         self.deviance_ = family.deviance(y, μ, deviance_weights)
         self.n = float(np.sum(frequency_weights[deviance_weights > 0]))

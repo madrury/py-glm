@@ -6,7 +6,7 @@ import pytest
 import statsmodels.api as sm
 
 from glm.families import Bernoulli, ExponentialFamily, Gamma, Gaussian, Poisson
-from glm.glm import GLM, has_converged
+from glm.glm import GLM, ConvergenceWarning, has_converged
 
 N = 500
 
@@ -220,6 +220,8 @@ def test_cold_start_without_intercept_handles_large_predictors(
     np.testing.assert_allclose(model.coef_, zero_start.coef_)
 
 
+# The fit stops before converging on purpose.
+@pytest.mark.filterwarnings("ignore::glm.glm.ConvergenceWarning")
 @pytest.mark.parametrize("family", [Poisson(), Bernoulli()])
 @pytest.mark.parametrize("alpha", [0.0, 5.0])
 def test_stored_fit_describes_the_returned_coefficients(
@@ -258,3 +260,26 @@ def test_has_converged_at_a_perfect_fit() -> None:
 @pytest.mark.parametrize("penalized_deviance", [np.inf, np.nan])
 def test_has_not_converged_with_non_finite_deviance(penalized_deviance: float) -> None:
     assert not has_converged(np.ones(2), np.ones(2), penalized_deviance, tol=1e-8)
+
+
+def _gamma_data() -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(154)
+    x = rng.normal(size=300)
+    y = rng.gamma(2.0, np.exp(0.5 + x) / 2.0)
+    return np.column_stack([np.ones(300), x]), y
+
+
+def test_stopping_at_max_iter_warns() -> None:
+    X, y = _gamma_data()
+    with pytest.warns(ConvergenceWarning, match="max_iter=1"):
+        model = GLM(Gamma()).fit(X, y, max_iter=1)
+    assert model.converged_ is False
+    assert model.n_iter_ == 1
+
+
+@pytest.mark.filterwarnings("error::glm.glm.ConvergenceWarning")
+def test_converged_fit_does_not_warn() -> None:
+    X, y = _gamma_data()
+    model = GLM(Gamma()).fit(X, y)
+    assert model.converged_ is True
+    assert model.n_iter_ is not None and 1 <= model.n_iter_ < 100
