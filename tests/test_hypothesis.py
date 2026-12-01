@@ -124,9 +124,7 @@ def test_dropping_terms_matches_hand_built_constraints() -> None:
 def test_invariant_to_recombining_the_equations() -> None:
     df = _frame(Poisson())
     model = GLM(Poisson()).fit(df, formula="y ~ x1 + x2 + x3")
-    constraint = ConstraintEquation.from_constraint_formula(
-        "x1 = x2, x3 = 0.1", names=["Intercept", "x1", "x2", "x3"]
-    )
+    constraint = ConstraintEquation.from_constraint_formula("x1 = x2, x3 = 0.1", model)
     M = np.array([[2.0, 1.0], [-1.0, 3.0]])
     recombined = ConstraintEquation.from_arrays(M @ constraint.C, M @ constraint.c)
     original = model.tests.wald(constraint=constraint)
@@ -324,3 +322,147 @@ def test_p_values_are_uniform_under_the_null() -> None:
         model = GLM(Poisson()).fit(df, formula="y ~ x1 + x2 + x3")
         p_values[i] = model.tests.wald("x2 = 0, x3 = 0").p_value
     assert sts.kstest(p_values, "uniform").pvalue > 0.01
+
+
+# Terms with several coefficients, such as categorical variables and splines.
+TERM_FORMULA = "y ~ C(g) + cs(x1, df=4, constraints='center') + x2"
+
+
+@pytest.fixture
+def term_model(poisson_frame: pd.DataFrame) -> GLM:
+    return GLM(Poisson()).fit(poisson_frame, formula=TERM_FORMULA)
+
+
+def test_term_set_to_zero_tests_all_its_coefficients(
+    term_model: GLM, poisson_frame: pd.DataFrame
+) -> None:
+    by_term = term_model.tests.wald("C(g) = 0")
+    by_coefficients = term_model.tests.wald("`C(g)[T.b]` = 0, `C(g)[T.c]` = 0")
+    by_null = term_model.tests.wald(
+        null="y ~ cs(x1, df=4, constraints='center') + x2", X=poisson_frame
+    )
+    assert by_term.q == 2
+    assert by_term.statistic == pytest.approx(by_coefficients.statistic, rel=1e-12)
+    assert by_term.statistic == pytest.approx(by_null.statistic, rel=1e-8)
+    # The summary shows the hypothesis as written.
+    assert by_term.constraint.description == "C(g) = 0"
+
+
+def test_bare_term_means_zero(term_model: GLM) -> None:
+    assert term_model.tests.wald("C(g)").statistic == pytest.approx(
+        term_model.tests.wald("C(g) = 0").statistic, rel=1e-12
+    )
+
+
+@pytest.mark.parametrize(
+    "hypothesis",
+    [
+        "cs(x1, df=4, constraints='center') = 0",
+        "cs(x1,df=4,constraints='center') = 0",
+        'cs(x1, df=4, constraints="center") = 0',
+    ],
+)
+def test_term_matches_however_it_is_spaced_or_quoted(
+    term_model: GLM, hypothesis: str
+) -> None:
+    columns = ", ".join(
+        f"`{name}` = 0" for name in term_model.X_names or [] if name.startswith("cs(")
+    )
+    result = term_model.tests.wald(hypothesis)
+    assert result.q == 4
+    assert result.statistic == pytest.approx(
+        term_model.tests.wald(columns).statistic, rel=1e-12
+    )
+
+
+def test_term_combines_with_other_constraints(term_model: GLM) -> None:
+    result = term_model.tests.wald("C(g) = 0, x2 = 0")
+    expected = term_model.tests.wald("`C(g)[T.b]` = 0, `C(g)[T.c]` = 0, x2 = 0")
+    assert result.q == 3
+    assert result.statistic == pytest.approx(expected.statistic, rel=1e-12)
+
+
+@pytest.mark.parametrize(
+    "hypothesis", ["C(g) = 1", "C(g) + x2 = 0", "C(g) = x2", "2 * C(g) = 0"]
+)
+def test_term_used_other_than_set_to_zero_raises(
+    term_model: GLM, hypothesis: str
+) -> None:
+    with pytest.raises(ValueError, match="can only stand alone"):
+        term_model.tests.wald(hypothesis)
+
+
+def test_unknown_term_raises_listing_the_terms(term_model: GLM) -> None:
+    with pytest.raises(
+        ValueError, match=r"'C\(h\)'.*terms that stand.*'C\(g\)'"
+    ) as error:
+        term_model.tests.wald("C(h) = 0")
+    # The intercept's term, 1, isn't one: it can't be named in a constraint.
+    listed_terms = str(error.value).split("terms that stand for other coefficients")[1]
+    assert "'1'" not in listed_terms
+
+
+def test_two_level_categorical_term(poisson_frame: pd.DataFrame) -> None:
+    # A term with a single coefficient, named differently from the term.
+    frame = poisson_frame.assign(two=np.where(poisson_frame["x1"] > 0, "p", "q"))
+    model = GLM(Poisson()).fit(frame, formula="y ~ C(two) + x2")
+    result = model.tests.wald("C(two) = 0")
+    assert result.q == 1
+    assert result.statistic == pytest.approx(
+        model.tests.wald("`C(two)[T.q]` = 0").statistic, rel=1e-12
+    )
+    with pytest.raises(ValueError, match=r"expands to the coefficients \['C\(two\)"):
+        model.tests.wald("C(two) = 1")
+
+
+@pytest.fixture
+def interaction_model(poisson_frame: pd.DataFrame) -> GLM:
+    return GLM(Poisson()).fit(poisson_frame, formula="y ~ C(g) * x2")
+
+
+@pytest.mark.parametrize("hypothesis", ["`C(g):x2` = 0", "`x2:C(g)` = 0"])
+def test_backticked_interaction_term(interaction_model: GLM, hypothesis: str) -> None:
+    result = interaction_model.tests.wald(hypothesis)
+    expected = interaction_model.tests.wald("`C(g)[T.b]:x2` = 0, `C(g)[T.c]:x2` = 0")
+    assert result.q == 2
+    assert result.statistic == pytest.approx(expected.statistic, rel=1e-12)
+
+
+@pytest.mark.parametrize("hypothesis", ["C(g):x2 = 0", "C(g)[T.b]:x2 = 0"])
+def test_unquoted_interaction_raises(interaction_model: GLM, hypothesis: str) -> None:
+    with pytest.raises(ValueError, match="unquoted ':'.*backticks"):
+        interaction_model.tests.wald(hypothesis)
+
+
+def test_unquoted_interaction_raises_without_expandable_terms(
+    poisson_frame: pd.DataFrame,
+) -> None:
+    # Every term of this model is its own coefficient, x1:x2 included, so no
+    # term expansion happens; the check must not depend on it.
+    model = GLM(Poisson()).fit(poisson_frame, formula="y ~ x1 * x2")
+    with pytest.raises(ValueError, match="unquoted ':'.*backticks"):
+        model.tests.wald("x1:x2 = 0")
+    assert model.tests.wald("`x1:x2` = 0").q == 1
+
+
+def test_term_in_a_kept_interaction_warns(interaction_model: GLM) -> None:
+    with pytest.warns(UserWarning, match="'C\\(g\\)'.*C\\(g\\):x2.*coded"):
+        interaction_model.tests.wald("C(g) = 0")
+
+
+@pytest.mark.filterwarnings("error")
+def test_no_marginality_warning_without_a_containing_term(
+    interaction_model: GLM, term_model: GLM
+) -> None:
+    interaction_model.tests.wald("`C(g):x2` = 0")
+    term_model.tests.wald("C(g) = 0")
+
+
+def test_array_model_constraints_are_unchanged(
+    poisson_model: GLM, poisson_frame: pd.DataFrame
+) -> None:
+    model = GLM(Poisson()).fit(
+        poisson_model.design_matrix(poisson_frame),
+        poisson_model.response_vector(poisson_frame),
+    )
+    assert model.tests.wald("X1 = 0, X2 = 0").q == 2

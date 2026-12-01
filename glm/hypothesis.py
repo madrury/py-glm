@@ -10,7 +10,7 @@ import scipy.linalg as linalg
 import warnings
 from typing import Self
 from dataclasses import dataclass
-from formulaic.utils.constraints import LinearConstraints
+from formulaic.parser.types import Term
 
 from glm.families import TestDistribution
 from glm.types import (
@@ -22,7 +22,8 @@ from glm.types import (
     DesignMatrix,
     CoefficientVector,
 )
-from glm.utils import check_constraint_formula, hash_array
+from glm.constraints import parse_constraint_formula
+from glm.utils import hash_array
 from glm.encoding import encode_design, learn_formula
 
 if TYPE_CHECKING:
@@ -81,42 +82,50 @@ class ConstraintEquation:
         return cls(C, c, f"Cβ = c, C of shape {C.shape}")
 
     @classmethod
-    def from_constraint_formula(
-        cls, formula: ConstraintFormula, names: list[str]
-    ) -> Self:
+    def from_constraint_formula(cls, formula: ConstraintFormula, model: GLM) -> Self:
         """Construct a ConstraintEquation from a formula listing explicit
-        constraint equations.
+        constraint equations on a model's coefficients.
 
         Valid examples:
-            from_constraint_formula('x1 = x2, x2 = x3', names=model.X_names)
-            from_constraint_formula('x1 = 0, x2 = 0', names=model.X_names)
-            from_constraint_formula('x1, x2', names=model.X_names)
-            from_constraint_formula('C(x)[T.a] = 0', names=model.X_names)
-            from_constraint_formula('cs(x, df=3)[1] = 0', names=model.X_names)
+            from_constraint_formula('x1 = x2, x2 = x3', model)
+            from_constraint_formula('x1 = 0, x2 = 0', model)
+            from_constraint_formula('x1, x2', model)
+            from_constraint_formula('C(x)[T.a] = 0', model)
+            from_constraint_formula('cs(x, df=3)[1] = 0', model)
 
-        Invalid Examples:
-            from_constraint_formula('x1 = x2 = x3', names=model.X_names)
-            from_constraint_formula('x1 = x2 = 0', names=model.X_names)
+        For a model fit with a formula, a term of the model that stands for
+        other coefficients, such as a categorical variable or a spline, may
+        stand alone in a constraint, set to zero, to say that all of its
+        coefficients are zero:
+            from_constraint_formula('C(x) = 0', model)
+            from_constraint_formula('C(x)', model)
+            from_constraint_formula('cs(x, df=3) = 0, x2 = 0', model)
+
+        An interaction term must be quoted with backticks, as in
+        '`C(x):x2` = 0'. Testing a term that is part of an interaction the
+        model keeps, such as testing C(x) = 0 when the model has C(x):x2, warns:
+        that hypothesis depends on how the variables are coded.
+
+        Invalid examples:
+            from_constraint_formula('x1 = x2 = x3', model)
+            from_constraint_formula('x1 = x2 = 0', model)
+            from_constraint_formula('C(x) = 1', model)
+            from_constraint_formula('C(x) + x1 = 0', model)
 
         Parameters
         ----------
         formula: ConstraintFormula
             Formula listing the linear constraints.
 
-        names: list[str]
-            Full list of design column names for model, in order the model
-            expects them. Enumerates all terms that may appear in the constraint
-            formulas.
+        model: GLM
+            The fit model whose coefficients are being constrained. Its
+            coefficient names, and its formula's terms (if it has any), may
+            appear in the constraint formula.
         """
-        check_constraint_formula(formula)
-        try:
-            lc = LinearConstraints.from_spec(formula, variable_names=names)
-        except KeyError as e:
-            raise ValueError(
-                f"Constraint formula {formula!r} names {e.args[0]!r}, which is"
-                f" not a coefficient of the model. The coefficients are {names}."
-            ) from e
-        return cls(lc.constraint_matrix, lc.constraint_values, formula)
+        parsed = parse_constraint_formula(formula, model)
+        for term in parsed.expanded_terms:
+            _warn_if_not_marginal(term, model)
+        return cls(parsed.C, parsed.c, formula)
 
     @classmethod
     def from_null_model_formula(
@@ -130,10 +139,7 @@ class ConstraintEquation:
             ConstraintEquation.from_null_model_formula(model, 'y ~ x1', X)
 
         In the example, the null hypothesis being asserted is equivalent to:
-            ConstraintEquation.from_constraint_formula(
-                'x2 = 0, x3 = 0',
-                names=model.X_names
-            )
+            ConstraintEquation.from_constraint_formula('x2 = 0, x3 = 0', model)
 
         but more sophisticated uses are possible, for example:
             model = GLM(family=Gaussian()).fit(
@@ -215,6 +221,35 @@ class ConstraintEquation:
 
     def meets(self, β: CoefficientVector) -> bool:
         return np.allclose(self.C @ β, self.c)
+
+
+def _warn_if_not_marginal(term: Term, model: GLM) -> None:
+    """Warn if a term in a constraint equation like `C(g) = 0` is part of a
+    higher order interaction term the model keeps, such as C(g):x.
+
+    In this case the test depends on how the *other* variables in the
+    interaction are coded: C(g) = 0 then says the levels of g don't differ
+    where those variables are zero. For example, at the origin chosen for x in
+    C(g):x, or at the reference level of h in C(g):C(h). The coding of g itself
+    doesn't matter. This is called the principle of marginality:
+
+    https://en.wikipedia.org/wiki/Principle_of_marginality
+    """
+    assert model.X_spec is not None
+    factors = set(term.factors)
+    containing = [
+        str(other) for other in model.X_spec.term_slices if factors < set(other.factors)
+    ]
+    if containing:
+        warnings.warn(
+            f"The principle of marginality may be violated: Testing that "
+            f"{str(term)!r} has no effect, while the model keeps the terms "
+            f"{containing}, which contain it. The hypothesis depends on how "
+            f"the other variables in those terms are coded, e.g. on the origin of "
+            f"a continuous variable, or the reference level of a categorical one, "
+            f"so it is rarely meaningful. Consider testing the higher order terms "
+            f"too, or nested models."
+        )
 
 
 @dataclass(frozen=True)
@@ -312,6 +347,14 @@ class HypothesisTests:
         model.tests.wald('x1, x2')              <- Zero right hand side inferred
         model.tests.wald('C(x)[T.a] = 0')       <- Category level `a`
         model.tests.wald('cs(x, df=3)[1] = 0')  <- One spline basis coefficient
+
+    A term of the model's formula that stands for other coefficients, such as a
+    categorical variable or a spline, may stand alone set to zero, meaning all
+    of its coefficients are zero. Quote interaction terms with backticks:
+
+        model.tests.wald('C(x) = 0')            <- No effect of x
+        model.tests.wald('cs(x, df=3) = 0, x2 = 0')
+        model.tests.wald('`C(x):x2` = 0')       <- No interaction
 
     Shorthands that use multiple = signs in one constraint equation are not
     supported. These are invalid:
@@ -422,9 +465,8 @@ class HypothesisTests:
                     "The data X is not needed when `hypothesis` is supplied, so is"
                     " being ignored."
                 )
-            assert self.model.X_names is not None
             constraint = ConstraintEquation.from_constraint_formula(
-                hypothesis, names=self.model.X_names
+                hypothesis, self.model
             )
         if null is not None:
             if X is None:

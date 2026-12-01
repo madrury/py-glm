@@ -154,13 +154,18 @@ coefficient of one. In the examples above, a policy's expected count of claims
 is its exposure times its yearly rate, so with a log link
 
 ```
-    log E[claims | X] = log(exposure) + Xβ,
+log E[claims | X] = log(exposure) + Xβ,
 ```
 
 and `offset=np.log(exposure)` ensures that the fit coefficients `coef_` describe
 the yearly claims rate.
 
-**Weights:** There are two kinds of weights, and they mean different things.
+**Weights:** Weights always weight the observations, the rows of the data. We
+*never* use "weights" to mean the model's coefficients, as some machine learning
+literature does.
+
+We distinguish between two kinds of weights. They mean different things, and
+mixing them up can lead to incorrect inferences:
 
 * `frequency_weights` say how many identical observations each row stands
 for, as when repeated records are compressed into one row with a count. Using
@@ -176,35 +181,91 @@ compressed_model = GLM(family=Poisson()).fit(
 ```
 
 * `precision_weights` say how much more precise each row's response is than a
-single observation's: its variance is divided by the weight. They're the natural
-weights for a response that's an average, rate, or proportion, such as a
-binomial proportion of successes weighted by its count of trials. For example,
-each policy's yearly claim rate, weighted by its exposure, gives exactly the
-same fit as its count of claims with the offset:
+single observation's. They're the natural weights for a response that's an
+*average*, or a proportion: an average of m observations has variance σ²/m, so
+it is precision weighted by m. (R's `glm` calls precision weights *prior
+weights*.)
+
+For example, an insurer's fleet policies (a single policy indemnifying multiple
+vehicles) each report their average cost per claim, over the fleet's claims:
 
 ```python
-rate_model = GLM(family=Poisson()).fit(
-    df.assign(rate=df["claims"] / df["exposure"]),
-    formula="rate ~ cs(age, df=5, constraints='center') + vehicle_value + C(region)",
-    precision_weights=df["exposure"],
+fleet_rng = np.random.default_rng(154)
+N_FLEETS = 300
+fleets = pd.DataFrame({
+    "vehicle_value": fleet_rng.gamma(shape=4.0, scale=5.0, size=N_FLEETS),
+    "region": fleet_rng.choice(["north", "south", "west"], size=N_FLEETS),
+    "claims": fleet_rng.integers(2, 40, size=N_FLEETS),
+})
+# Each claim's cost varies with standard deviation CLAIM_SD around the mean,
+# so a fleet's average over its claims has standard deviation
+# CLAIM_SD / sqrt(claims). I.e., the mean claim cost for a fleet is a *more
+# precise* estimate of the true mean than a single claim's cost.
+CLAIM_SD = 1500.0
+mean_cost = (
+    3000.0
+    + 40.0 * fleets["vehicle_value"]
+    + fleets["region"].map({"north": 0.0, "south": 500.0, "west": -300.0})
+)
+fleets["average_cost"] = fleet_rng.normal(
+    mean_cost, CLAIM_SD / np.sqrt(fleets["claims"])
+)
+# The correct model: passes the claim count as a precision weight.
+severity_model = GLM(family=Gaussian()).fit(
+    fleets,
+    formula="average_cost ~ vehicle_value + C(region)",
+    precision_weights=fleets["claims"],
 )
 ```
 
-Given the same values, both types of weights give the same coefficients, but only
-frequency weights count for additional observations. For families that estimate
-a dispersion, the two kinds of weights give different dispersions and standard
-errors. (R's `glm` calls precision weights *prior weights*.) The two kinds can
-be combined.
+The model's dispersion estimates the variance of a *single* claim's cost, so
+`np.sqrt(severity_model.dispersion_)` is about 1500.
 
-In particular, we never use *weights* to mean the model coeffiients/parameters,
-in contrast with some machine learning literature.
+**Using the wrong kind of weight:** Both kinds give the same coefficients, so a
+mistake doesn't show in the estimates, only in the inference. Passing the claim
+counts as frequency weights instead says that each fleet's average was observed
+once *per claim*, as identical, independent records: 6489 observations rather
+than 300 averages. The standard errors come out far too small:
+
+```python
+wrong_model = GLM(family=Gaussian()).fit(
+    fleets,
+    formula="average_cost ~ vehicle_value + C(region)",
+    frequency_weights=fleets["claims"],
+)
+pd.DataFrame(
+    {
+        "estimate": severity_model.coef_,
+        "precision weights": severity_model.coef_standard_error_,
+        "frequency weights": wrong_model.coef_standard_error_,
+    },
+    index=severity_model.X_names,
+).round(1)
+```
+
+```
+                    estimate  precision weights  frequency weights
+Intercept             3030.0               51.5               11.0
+vehicle_value           39.2                2.0                0.4
+C(region)[T.south]     538.2               46.7               10.0
+C(region)[T.west]     -330.7               46.2                9.9
+```
+
+This happens only for families that estimate a dispersion. For a Poisson or
+Bernoulli model, the dispersion is fixed, and the two kinds of weights give the
+same standard errors too.
+
+The two kinds can be combined.
+
+For a count observed over an exposure, as in the claims data above, use an
+offset rather than precision weights: the offset keeps the model a Poisson model
+of the counts, which is how they arise.
 
 **Missing values:** `fit`, `predict`, and `score` raise an error if the data
 contain any missing or infinite values (`np.nan`, `np.inf`, `pd.NA`, `None`),
 rather than silently dropping rows, which would misalign the data with any
 offsets, weights, or predictions. Dealing with missing values is thus the
 user's responsibility: drop or impute missing values before fitting models.
-
 
 ## Prediction
 Predictions from an array are also made in `sklearn` style:
@@ -299,6 +360,23 @@ formula_model.tests.wald("C(region)[T.south] = 0, C(region)[T.west] = 0").summar
 ```
 Wald Test
   Null Hypothesis: C(region)[T.south] = 0, C(region)[T.west] = 0
+  Constraints:     q = 2
+  Statistic:       W = 11.5
+  Reference:       χ²(2)
+  p-value:         0.00322
+```
+
+A term of the formula with several coefficients, such as a categorical variable
+or a spline, can be set to zero as a whole, meaning all of its coefficients are
+zero. So this is the same test:
+
+```python
+formula_model.tests.wald("C(region) = 0").summary()
+```
+
+```
+Wald Test
+  Null Hypothesis: C(region) = 0
   Constraints:     q = 2
   Statistic:       W = 11.5
   Reference:       χ²(2)
