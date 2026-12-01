@@ -117,6 +117,12 @@ predictor is duplicated, or a spline basis includes the intercept. Ridge models
 do not require linear independence, so rank-deficient designs do not raise for
 regularized regressions.
 
+**Missing values:** `fit`, `predict`, and `score` raise an error if the data
+contain any missing or infinite values (`np.nan`, `np.inf`, `pd.NA`, `None`),
+rather than silently dropping rows, which would misalign the data with any
+offsets, weights, or predictions. Dealing with missing values is thus the
+user's responsibility: drop or impute missing values before fitting models.
+
 ### Model Formulas
 If your data resides in a `pandas.DataFrame`, you can pass it to `fit` along
 with a model formula:
@@ -264,12 +270,6 @@ The two kinds can be combined.
 For a count observed over an exposure, as in the claims data above, use an
 offset rather than precision weights: the offset keeps the model a Poisson model
 of the counts, which is how they arise.
-
-**Missing values:** `fit`, `predict`, and `score` raise an error if the data
-contain any missing or infinite values (`np.nan`, `np.inf`, `pd.NA`, `None`),
-rather than silently dropping rows, which would misalign the data with any
-offsets, weights, or predictions. Dealing with missing values is thus the
-user's responsibility: drop or impute missing values before fitting models.
 
 ## Prediction
 Predictions from an array are also made in `sklearn` style:
