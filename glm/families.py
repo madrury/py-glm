@@ -7,7 +7,7 @@ from typing import ClassVar
 import numpy as np
 import numpy.typing as npt
 import scipy.stats as sts
-from scipy.special import xlogy
+from scipy.special import expit, rel_entr
 
 from glm.types import (
     Deviance,
@@ -234,6 +234,22 @@ class ExponentialFamily(ABC):
         )
         return working_weights
 
+    def _score_weights(
+        self,
+        eta: LinearPredictor,
+        mu: MeanVector,
+        weights: DevianceWeights,
+    ) -> WorkingWeights:
+        """The factor multiplying (y - μ) in the score: weight * (dμ/dη) / V(μ).
+
+        Subclasses with a canonical link override this to return weights
+        directly, since dμ/dη = V(μ), avoiding 0/0 when μ hits a boundary.
+        """
+        score_weights: WorkingWeights = (
+            weights * self.d_inv_link(eta, mu) / self.variance(mu)
+        )
+        return score_weights
+
     @abstractmethod
     def link(self, mu: MeanVector) -> LinearPredictor:
         pass
@@ -318,7 +334,7 @@ class Bernoulli(ExponentialFamily):
         return np.log(mu / (1 - mu))
 
     def inv_link(self, eta: LinearPredictor) -> MeanVector:
-        return 1 / (1 + np.exp(-eta))
+        return np.asarray(expit(eta), dtype=np.float64)
 
     def d_inv_link(self, eta: LinearPredictor, mu: MeanVector) -> InverseLinkDerivative:
         return mu * (1 - mu)
@@ -326,17 +342,34 @@ class Bernoulli(ExponentialFamily):
     def variance(self, mu: MeanVector) -> VarianceVector:
         return mu * (1 - mu)
 
+    def working_weights(
+        self,
+        eta: LinearPredictor,
+        mu: MeanVector,
+        weights: DevianceWeights,
+    ) -> WorkingWeights:
+        working_weights: WorkingWeights = weights * mu * (1 - mu)
+        return working_weights
+
+    def _score_weights(
+        self,
+        eta: LinearPredictor,
+        mu: MeanVector,
+        weights: DevianceWeights,
+    ) -> WorkingWeights:
+        return weights
+
     def unit_deviance(self, y: ResponseVector, mu: MeanVector) -> UnitDeviances:
         # The binomial unit deviance, so that a response may also be a
         # proportion of successes, weighted by its number of trials (i.e.
-        # binomial data). xlogy takes 0 log(0) as 0, the saturated model's
-        # log-likelihood for an outcome it fits exactly. For a 0/1 response, the
-        # y log(y) terms are always 0, leaving:
+        # binomial data). rel_entr(y, mu) evaluates y log(y / mu) with
+        # 0 log(0 / mu) = 0 even when mu = 0, avoiding 0/0 at the boundaries.
+        # For a 0/1 response, the y log(y) terms are always 0, leaving:
         #     -2 (y log(mu) + (1 - y) log(1 - mu))
         # which is maybe more familiar in ML tradition as twice the log loss
         # (binary cross-entropy).
         unit_deviances: UnitDeviances = np.asarray(
-            2 * (xlogy(y, y / mu) + xlogy(1 - y, (1 - y) / (1 - mu))),
+            2 * (rel_entr(y, mu) + rel_entr(1 - y, 1 - mu)),
             dtype=np.float64,
         )
         return unit_deviances
@@ -382,10 +415,30 @@ class QuasiPoisson(ExponentialFamily):
     def variance(self, mu: MeanVector) -> VarianceVector:
         return mu
 
+    def working_weights(
+        self,
+        eta: LinearPredictor,
+        mu: MeanVector,
+        weights: DevianceWeights,
+    ) -> WorkingWeights:
+        working_weights: WorkingWeights = weights * mu
+        return working_weights
+
+    def _score_weights(
+        self,
+        eta: LinearPredictor,
+        mu: MeanVector,
+        weights: DevianceWeights,
+    ) -> WorkingWeights:
+        return weights
+
     def unit_deviance(self, y: ResponseVector, mu: MeanVector) -> UnitDeviances:
-        # xlogy takes 0 log(0) to be 0, the saturated model's log-likelihood for
-        # a count of zero.
-        unit_deviances: UnitDeviances = 2 * (xlogy(y, y / mu) - (y - mu))
+        # rel_entr evaluates y log(y / mu) with 0 log(0 / mu) = 0 even when
+        # mu = 0, avoiding 0/0 when a count and mean are both zero.
+        unit_deviances: UnitDeviances = np.asarray(
+            2 * (rel_entr(y, mu) - (y - mu)),
+            dtype=np.float64,
+        )
         return unit_deviances
 
     def sample(

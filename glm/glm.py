@@ -25,7 +25,6 @@ from glm.types import (
     ModelFormula,
     FrequencyWeights,
     InformationMatrix,
-    InverseLinkDerivative,
     LinearPredictor,
     MeanVector,
     Offset,
@@ -36,7 +35,6 @@ from glm.types import (
     ScoringStep,
     StandardErrorVector,
     Standardization,
-    VarianceVector,
 )
 from glm.utils import (
     check_full_rank,
@@ -518,8 +516,6 @@ class GLM:
         # Begin main fitting loop:
         η = design @ β + offset
         μ = family.inv_link(η)
-        dμ = family.d_inv_link(η, μ)
-        var = family.variance(μ)
         penalized_deviance = self._penalized_deviance(
             y, μ, β, penalized_coefficients, deviance_weights
         )
@@ -527,14 +523,17 @@ class GLM:
         n_iter = 0
         while n_iter < max_iter and not is_converged:
             # The gradient and expected Hessian of half the penalized deviance.
-            gradient = self._deviance_gradient(design, y, μ, dμ, var, deviance_weights)
+            gradient = self._deviance_gradient(design, y, η, μ, deviance_weights)
             hessian: DevianceHessian = self._information_matrix(
                 design, η, μ, deviance_weights
             )
             if self._is_regularized():
                 gradient = gradient + self._penalty_gradient(β, penalized_coefficients)
                 hessian = self._add_penalty_hessian(hessian, penalized_coefficients)
-            step = np.linalg.solve(hessian, gradient)
+            try:
+                step = np.linalg.solve(hessian, gradient)
+            except np.linalg.LinAlgError as e:
+                raise ValueError(NON_FINITE_ESTIMATES_MESSAGE) from e
             # Check before stepping, as the convergence check uses predicted
             # decrease, which is the first order estimate of decrease using the
             # current β. Take the step either way: at convergence it is tiny,
@@ -547,8 +546,6 @@ class GLM:
             # used later to update to the final information matrix.
             η = design @ β + offset
             μ = family.inv_link(η)
-            dμ = family.d_inv_link(η, μ)
-            var = family.variance(μ)
             penalized_deviance = self._penalized_deviance(
                 y, μ, β, penalized_coefficients, deviance_weights
             )
@@ -936,15 +933,14 @@ class GLM:
         self,
         X: DesignMatrix,
         y: ResponseVector,
+        η: LinearPredictor,
         μ: MeanVector,
-        dμ: InverseLinkDerivative,
-        var: VarianceVector,
         deviance_weights: DevianceWeights,
     ) -> DevianceGradient:
         """The gradient of half the deviance with respect to the coefficients,
         -Xᵗ (y - μ) dμ / V(μ), deviance weighted. This is -φ times the score,
         the gradient of the log likelihood."""
-        working_residuals = deviance_weights * (y - μ) * (dμ / var)
+        working_residuals = (y - μ) * self.family._score_weights(η, μ, deviance_weights)
         return -np.sum(X * working_residuals.reshape(-1, 1), axis=0)
 
     def _information_matrix(
