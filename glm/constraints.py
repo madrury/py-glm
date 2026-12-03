@@ -9,7 +9,7 @@ themselves (see LinearConstraints). This module adds what py-glm needs on top:
 - Terms of a model's formula that stand for other (potentially multiple)
 coefficients, such as a categorical variable or a spline, which may be set to
 zero as a whole: 'C(g) = 0' is rewritten as one '= 0' equation per coefficient
-of C(g).  
+of C(g).
 - Error messages in terms of the model's coefficient and term names.
 
 Checks and messaging around what a constraint *means* statistically, such as the

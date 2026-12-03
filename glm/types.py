@@ -205,6 +205,20 @@ type UnitDeviances = npt.NDArray[np.float64]
 type Deviance = float
 """A (possibly penalized) deviance."""
 
+# Fit diagnostics.
+type DeviancePath = npt.NDArray[np.float64]
+"""The penalized deviance at each Fisher scoring iterate, starting point first,
+shape (n_iter + 1,)."""
+
+type CoefficientPath = npt.NDArray[np.float64]
+"""The coefficients at each Fisher scoring iterate, on the original scale,
+starting point first, shape (n_iter + 1, p)."""
+
+type RelativeDecrements = npt.NDArray[np.float64]
+"""The squared Newton decrement at each Fisher scoring step, relative to the
+penalized deviance, λ²/|F|; a fit converges at the first step where it is at most
+tol, shape (n_iter,)."""
+
 # Hypothesis test specification.
 type ConstraintMatrix = npt.NDArray[np.float64]
 """The left hand side of a linear constraint equation Cβ = c, shape (q, p)."""

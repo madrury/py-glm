@@ -79,8 +79,22 @@ class ExponentialFamily(ABC):
         model's fit. Implemented once, here, from unit_deviance.
 
     working_weights:
-        The weights W of the information matrix XᵗWX. Implemented once, here,
-        from d_inv_link and variance.
+        The diagonal weight matrix W of the information matrix XᵗWX. Implemented
+        here as:
+            W = weight * (dμ/dη)² / V(μ)
+        canonical link families should override it using the algebraic
+        cancellation from dμ/dη = V:
+            W = weight * dμ/dη
+        This form avoids 0/0 when μ reaches a boundary.
+
+    score_weights:
+        The factor multiplying y - μ in the score (gradient of the
+        log-likelihood, so up to proportionality, the gradient of the deviance):
+            w = weight * (dμ/dη) / V(μ)
+        canonical link families should override it using the algebraic
+        cancellation from dμ/dη = V:
+            w = weight
+        This form avoids 0/0 when μ reaches a boundary.
 
     coefficient_test:
         The reference distribution for testing that a coefficient is zero:
@@ -210,12 +224,22 @@ class ExponentialFamily(ABC):
         mu: MeanVector,
         weights: DevianceWeights,
     ) -> WorkingWeights:
-        """The weights W of the information matrix XᵗWX, at the means μ:
-        W = weight * (dμ/dη)² / V(μ).
+        """The diagonal weight matrix W of the information matrix XᵗWX.
+        Implemented here as:
+
+            W = weight * (dμ/dη)² / V(μ)
+
+        canonical link families should override this method using the algebraic
+        cancellation following from dμ/dη = V:
+
+            W = weight * dμ/dη
+
+        This form avoids 0/0 when μ reaches a boundary.
 
         These weight each row's contribution to the expected second derivative
-        of half the deviance, so they carry the deviance weights. They are also
-        the weights of Fisher scoring's weighted least squares step.
+        of half the deviance, so the `weight` above are the row's deviance
+        weights. They are also the weights of Fisher scoring's weighted least
+        squares step.
 
         Parameters
         ----------
@@ -234,16 +258,36 @@ class ExponentialFamily(ABC):
         )
         return working_weights
 
-    def _score_weights(
+    def score_weights(
         self,
         eta: LinearPredictor,
         mu: MeanVector,
         weights: DevianceWeights,
     ) -> WorkingWeights:
-        """The factor multiplying (y - μ) in the score: weight * (dμ/dη) / V(μ).
+        """
+        The factor w multiplying y - μ in the score (gradient of the
+        log-likelihood, so up to proportionality, the gradient of the deviance):
 
-        Subclasses with a canonical link override this to return weights
-        directly, since dμ/dη = V(μ), avoiding 0/0 when μ hits a boundary.
+            w = weight * (dμ/dη) / V(μ)
+
+        canonical link families should override it using the algebraic
+        cancellation following from dμ/dη = V:
+
+            w = weight
+
+        This form avoids 0/0 when μ reaches a boundary.
+
+        Parameters
+        ----------
+        eta: array, shape (n_samples, )
+            The linear predictor η.
+
+        mu: array, shape (n_samples, )
+            The means μ, the inverse link of η.
+
+        weights: array, shape (n_samples, )
+            Each row's weight on its contribution to the deviance: its
+            frequency weight times its precision weight.
         """
         score_weights: WorkingWeights = (
             weights * self.d_inv_link(eta, mu) / self.variance(mu)
@@ -351,7 +395,7 @@ class Bernoulli(ExponentialFamily):
         working_weights: WorkingWeights = weights * mu * (1 - mu)
         return working_weights
 
-    def _score_weights(
+    def score_weights(
         self,
         eta: LinearPredictor,
         mu: MeanVector,
@@ -424,7 +468,7 @@ class QuasiPoisson(ExponentialFamily):
         working_weights: WorkingWeights = weights * mu
         return working_weights
 
-    def _score_weights(
+    def score_weights(
         self,
         eta: LinearPredictor,
         mu: MeanVector,
