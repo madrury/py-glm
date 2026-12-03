@@ -12,6 +12,7 @@ from glm.standardize import Standardizer, check_standardizer
 from glm.hypothesis import HypothesisTests
 from glm.types import (
     CoefficientMask,
+    CoefficientPath,
     CoefficientSummary,
     CoefficientVector,
     CovarianceMatrix,
@@ -19,6 +20,7 @@ from glm.types import (
     DesignMatrix,
     DesignSpec,
     Deviance,
+    DeviancePath,
     DevianceGradient,
     DevianceHessian,
     DevianceWeights,
@@ -28,6 +30,7 @@ from glm.types import (
     LinearPredictor,
     MeanVector,
     Offset,
+    RelativeDecrements,
     RowSeries,
     PValueVector,
     PrecisionWeights,
@@ -51,6 +54,10 @@ NON_FINITE_ESTIMATES_MESSAGE = (
     "when the maximum likelihood estimate does not exist, e.g. a binary response "
     "that is all zeros or all ones, or one perfectly separated by the predictors."
 )
+FAILED_FIT_DIAGNOSTICS_HINT = (
+    " The model's fit_diagnostics_ has the path of the deviance and coefficients"
+    " up to the failure."
+)
 REGULARIZED_INFERENCE_MESSAGE = (
     "Standard errors, covariances and p-values are not available for "
     "regularized models: the penalty biases the estimates, so intervals built "
@@ -62,7 +69,55 @@ REGULARIZED_INFERENCE_MESSAGE = (
 class ConvergenceWarning(UserWarning):
     """Fisher scoring stopped at max_iter iterations before meeting its
     convergence tolerance, so the estimates may not be the maximum likelihood
-    (or penalized) estimates."""
+    (or penalized maximum likelihood) estimates."""
+
+
+@dataclass(frozen=True, eq=False)
+class FitDiagnostics:
+    """How Fisher scoring evolved: the path of the penalized deviance over the
+    iterations, the coefficients over the iterations, and the relative Newton
+    decrement at each step (which decides convergence). Useful for investigating
+    a fit that didn't converge:
+
+      - A deviance decreasing steadily toward zero, with coefficients growing
+        without bound, suggests the maximum likelihood estimate doesn't exist,
+        e.g. a binary response separated by the predictors.
+      - Decrements falling steadily on a log scale suggest the fit simply
+        needs more iterations.
+      - A deviance that rises and falls suggests the full Fisher steps
+        overshoot.
+
+    Attributes
+    ----------
+    deviances: array, shape (n_iter + 1, )
+        The penalized deviance at each iterate. The first entry is the deviance
+        of the chosen initial model coefficients.
+
+    coefficients: array, shape (n_iter + 1, p)
+        The coefficients at each iterate, on the original scale.
+
+    relative_decrements: array, shape (n_iter, )
+        The squared Newton decrement at each step, relative to the penalized
+        deviance, λ²/|F|. The fit converges at the first step where it is at
+        most tol.
+
+    tol: float
+        The convergence tolerance the fit used.
+
+    converged: bool
+        Whether the fit met the tolerance within max_iter iterations.
+    """
+
+    deviances: DeviancePath
+    coefficients: CoefficientPath
+    relative_decrements: RelativeDecrements
+    tol: float
+    converged: bool
+
+    @property
+    def n_iter(self) -> int:
+        """The count of Fisher scoring iterations the fit took."""
+        return int(self.relative_decrements.shape[0])
 
 
 @dataclass(frozen=True)
@@ -234,12 +289,13 @@ class GLM:
         Which optional inputs (an offset, and each kind of weights) the model
         was fit with, so that a bootstrap can check it's given the same ones.
 
-    converged_: bool
-        Whether Fisher scoring met its convergence tolerance within max_iter
-        iterations. If not, fit warns with a ConvergenceWarning.
-
-    n_iter_: integer
-        The count of Fisher scoring iterations the fit took.
+    fit_diagnostics_: FitDiagnostics
+        How Fisher scoring went: whether it converged, its count of iterations,
+        and the path of the deviance and coefficients over time. If the fit
+        didn't converge, `fit` warns with a ConvergenceWarning. If fitting
+        fails, e.g. with non-finite estimates, we raise an exception, but still
+        set this attribute with the path up to the failure. This allows the user
+        to diagnose the failure.
 
     Notes
     -----
@@ -270,8 +326,7 @@ class GLM:
         self.p: int | None = None
         self.information_matrix_: InformationMatrix | None = None
         self.fit_inputs_: FitInputs | None = None
-        self.converged_: bool | None = None
-        self.n_iter_: int | None = None
+        self.fit_diagnostics_: FitDiagnostics | None = None
 
     def fit(
         self,
@@ -347,14 +402,13 @@ class GLM:
         tol: float, non-negative and less than one
             The convergence tolerance for the fitting algorithm. Fitting stops
             when the decrease in the penalized deviance that the next step
-            predicts, relative to the penalized deviance, is within this
-            tolerance (see has_converged). The default, 1e-8, matches the
+            predicts, relative to the current penalized deviance, is within this
+            tolerance (see relative_decrement). The default, 1e-8, matches the
             relative tolerance of R's glm.control and of statsmodels.
 
         validate_intercept: bool
             Should we defensively check that column 0 of the design matrix,
             X[:, 0], is an intercept? Defaults to True.
-
 
         Returns
         -------
@@ -382,6 +436,9 @@ class GLM:
         The two weights can be combined: each row's weight in the deviance is
         their product.
         """
+        # This protects against calling fit twice, having the model not raise,
+        # and leaving the initial fit's final state behind.
+        self._clear_fit_results()
         data = self._encode_training_data(
             X,
             y,
@@ -528,12 +585,35 @@ class GLM:
             active_standardizer = standardizer
             design = active_standardizer.transform(X)
             β = active_standardizer.coef_to_standardized(warm_start)
-        # Begin main fitting loop:
+
+        # Closure to help convert coefficients back to their native scale.
+        def original_scale(β: CoefficientVector) -> CoefficientVector:
+            if active_standardizer is None:
+                return β
+            return active_standardizer.coef_to_original(β)
+
+        # ------------------------------------------------------------------------------
+        # Begin main loop:
+        # ------------------------------------------------------------------------------
         η = design @ β + offset
         μ = family.inv_link(η)
         penalized_deviance = self._penalized_deviance(
             y, μ, β, penalized_coefficients, deviance_weights
         )
+        # Record each iterate, for the fit's diagnostics.
+        deviance_path = [penalized_deviance]
+        coefficient_path = [original_scale(β)]
+        relative_decrements: list[float] = []
+
+        def diagnostics(converged: bool) -> FitDiagnostics:
+            return FitDiagnostics(
+                deviances=np.array(deviance_path),
+                coefficients=np.vstack(coefficient_path),
+                relative_decrements=np.array(relative_decrements),
+                tol=tol,
+                converged=converged,
+            )
+
         is_converged = False
         n_iter = 0
         while n_iter < max_iter and not is_converged:
@@ -548,12 +628,19 @@ class GLM:
             try:
                 step = np.linalg.solve(hessian, gradient)
             except np.linalg.LinAlgError as e:
-                raise ValueError(NON_FINITE_ESTIMATES_MESSAGE) from e
+                # Keep the path so far, so the caller can investigate the
+                # failure.
+                self.fit_diagnostics_ = diagnostics(converged=False)
+                raise ValueError(
+                    NON_FINITE_ESTIMATES_MESSAGE + FAILED_FIT_DIAGNOSTICS_HINT
+                ) from e
             # Check before stepping, as the convergence check uses predicted
-            # decrease, which is the first order estimate of decrease using the
-            # current β. Take the step either way: at convergence it is tiny,
-            # and refines the estimate.
-            is_converged = has_converged(gradient, step, penalized_deviance, tol)
+            # decrease, which is the first order estimate of the decrease using
+            # the current β. Take the step either way: at convergence it is
+            # tiny, and refines the estimate.
+            decrement = relative_decrement(gradient, step, penalized_deviance)
+            relative_decrements.append(decrement)
+            is_converged = decrement <= tol
             β = β - step
             # Update the fit values using the new coefficients for the next run
             # throught the loop. In case we terminate: the coefficients and
@@ -564,22 +651,25 @@ class GLM:
             penalized_deviance = self._penalized_deviance(
                 y, μ, β, penalized_coefficients, deviance_weights
             )
+            deviance_path.append(penalized_deviance)
+            coefficient_path.append(original_scale(β))
             n_iter += 1
 
-        if active_standardizer is not None:
-            β = active_standardizer.coef_to_original(β)
+        β = original_scale(β)
         if not np.all(np.isfinite(β)):
-            raise ValueError(NON_FINITE_ESTIMATES_MESSAGE)
+            # Keep the paths, so the caller may investigate the failure.
+            self.fit_diagnostics_ = diagnostics(converged=False)
+            raise ValueError(NON_FINITE_ESTIMATES_MESSAGE + FAILED_FIT_DIAGNOSTICS_HINT)
         if not is_converged:
             warnings.warn(
                 f"Fisher scoring did not converge within max_iter={max_iter} "
                 f"iterations (tol={tol}), so the estimates may be inaccurate. "
-                f"Consider a larger max_iter.",
+                f"Consider a larger max_iter, and see the model's "
+                f"fit_diagnostics_ for the path of the fit.",
                 ConvergenceWarning,
                 stacklevel=3,
             )
-        self.converged_ = is_converged
-        self.n_iter_ = n_iter
+        self.fit_diagnostics_ = diagnostics(converged=is_converged)
         self.coef_ = β
         self.deviance_ = family.deviance(y, μ, deviance_weights)
         self.n = float(np.sum(frequency_weights[deviance_weights > 0]))
@@ -899,6 +989,16 @@ class GLM:
     def is_fit(self) -> bool:
         return self.coef_ is not None
 
+    def _clear_fit_results(self) -> None:
+        """Clear final fit state."""
+        self.coef_ = None
+        self.deviance_ = None
+        self.n = None
+        self.p = None
+        self.information_matrix_ = None
+        self.fit_inputs_ = None
+        self.fit_diagnostics_ = None
+
     def _cold_start(
         self,
         X: DesignMatrix,
@@ -1041,13 +1141,14 @@ class GLM:
         self.X_names, self.y_name = other.X_names, other.y_name
 
 
-def has_converged(
+def relative_decrement(
     gradient: DevianceGradient,
     step: ScoringStep,
     penalized_deviance: Deviance,
-    tol: float,
-) -> bool:
-    """Has Fisher scoring converged, using the squared Newton decrement.
+) -> float:
+    """The squared Newton decrement relative to the penalized deviance, λ²/|F|,
+    which decides when Fisher scoring has converged: at the first step where it
+    is at most tol.
 
     Fisher scoring minimizes a quadratic model of the penalized deviance F
     around the current coefficients. With g the gradient of ½F, and H its
@@ -1061,10 +1162,9 @@ def has_converged(
 
         λ² = gᵗH⁻¹g = sᵗHs = gᵗs,
 
-    the squared Newton decrement [1], the decrease in F that the step
-    anticipates. We stop when this predicted decrease is small relative to F
-    itself, λ² ≤ tol · |F|, so that tol is unitless, as in the classic rule of
-    comparing successive deviances.
+    This is the squared Newton decrement [1], the decrease in F that the step
+    anticipates. Fitting stops when this predicted decrease is small relative
+    to F itself, λ²/|F| ≤ tol, so that tol is unitless.
 
     Two other views of λ²:
 
@@ -1100,15 +1200,12 @@ def has_converged(
         The penalized deviance F, at the coefficients the gradient was
         computed at.
 
-    tol: float
-        The convergence tolerance, on the predicted decrease in F relative to
-        F.
-
     Returns
     -------
-    converged: bool
-        Whether the predicted decrease is within the tolerance. Always False
-        if F isn't finite.
+    relative_decrement: float
+        λ²/|F|. It is zero when both are zero (a perfect fit), infinite when F
+        is zero but λ² isn't, and NaN when F isn't finite. In the last case NaN
+        ≤ tol is always false, so we never trigger convergence.
 
     References
     ----------
@@ -1116,6 +1213,8 @@ def has_converged(
        University Press, 2004, Section 9.5.1, "The Newton decrement".
     """
     if not np.isfinite(penalized_deviance):
-        return False
+        return float("nan")
     newton_decrement_squared = float(gradient @ step)
-    return newton_decrement_squared <= tol * abs(penalized_deviance)
+    if penalized_deviance == 0.0:
+        return 0.0 if newton_decrement_squared == 0.0 else float("inf")
+    return newton_decrement_squared / abs(float(penalized_deviance))

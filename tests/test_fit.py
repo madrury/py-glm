@@ -6,7 +6,7 @@ import pytest
 import statsmodels.api as sm
 
 from glm.families import Bernoulli, ExponentialFamily, Gamma, Gaussian, Poisson
-from glm.glm import GLM, ConvergenceWarning, has_converged
+from glm.glm import GLM, ConvergenceWarning, relative_decrement
 
 N = 500
 
@@ -245,21 +245,24 @@ def test_stored_fit_describes_the_returned_coefficients(
     )
 
 
-def test_has_converged_compares_predicted_decrease_to_deviance() -> None:
+def test_relative_decrement_is_the_predicted_decrease_over_the_deviance() -> None:
     gradient = np.array([1e-3, 2e-3])
     step = np.array([1e-3, 1e-3])
-    # The predicted decrease is gᵗs = 3e-6, against tol times the deviance.
-    assert has_converged(gradient, step, 100.0, tol=1e-7)
-    assert not has_converged(gradient, step, 100.0, tol=1e-9)
+    # The predicted decrease is gᵗs = 3e-6, relative to a deviance of 100.
+    assert relative_decrement(gradient, step, 100.0) == pytest.approx(3e-8)
 
 
-def test_has_converged_at_a_perfect_fit() -> None:
-    assert has_converged(np.zeros(2), np.zeros(2), 0.0, tol=1e-8)
+def test_relative_decrement_at_a_perfect_fit() -> None:
+    assert relative_decrement(np.zeros(2), np.zeros(2), 0.0) == 0.0
+    assert relative_decrement(np.ones(2), np.ones(2), 0.0) == np.inf
 
 
 @pytest.mark.parametrize("penalized_deviance", [np.inf, np.nan])
-def test_has_not_converged_with_non_finite_deviance(penalized_deviance: float) -> None:
-    assert not has_converged(np.ones(2), np.ones(2), penalized_deviance, tol=1e-8)
+def test_relative_decrement_never_converges_with_non_finite_deviance(
+    penalized_deviance: float,
+) -> None:
+    decrement = relative_decrement(np.ones(2), np.ones(2), penalized_deviance)
+    assert not decrement <= 1e-8
 
 
 def _gamma_data() -> tuple[np.ndarray, np.ndarray]:
@@ -271,15 +274,91 @@ def _gamma_data() -> tuple[np.ndarray, np.ndarray]:
 
 def test_stopping_at_max_iter_warns() -> None:
     X, y = _gamma_data()
-    with pytest.warns(ConvergenceWarning, match="max_iter=1"):
+    with pytest.warns(ConvergenceWarning, match="max_iter=1.*fit_diagnostics_"):
         model = GLM(Gamma()).fit(X, y, max_iter=1)
-    assert model.converged_ is False
-    assert model.n_iter_ == 1
+    assert model.fit_diagnostics_ is not None
+    assert model.fit_diagnostics_.converged is False
+    assert model.fit_diagnostics_.n_iter == 1
 
 
 @pytest.mark.filterwarnings("error::glm.glm.ConvergenceWarning")
 def test_converged_fit_does_not_warn() -> None:
     X, y = _gamma_data()
     model = GLM(Gamma()).fit(X, y)
-    assert model.converged_ is True
-    assert model.n_iter_ is not None and 1 <= model.n_iter_ < 100
+    assert model.fit_diagnostics_ is not None
+    assert model.fit_diagnostics_.converged is True
+    assert 1 <= model.fit_diagnostics_.n_iter < 100
+
+
+@pytest.mark.parametrize("alpha", [0.0, 2.0])
+def test_fit_diagnostics_describe_the_path(alpha: float) -> None:
+    X, y = _gamma_data()
+    model = GLM(Gamma(), alpha=alpha).fit(X, y)
+    diagnostics = model.fit_diagnostics_
+    assert diagnostics is not None and model.coef_ is not None
+    n_iter = diagnostics.n_iter
+    assert diagnostics.deviances.shape == (n_iter + 1,)
+    assert diagnostics.coefficients.shape == (n_iter + 1, X.shape[1])
+    # The path ends at the fit, on the original scale even when the solver
+    # worked on standardized columns.
+    np.testing.assert_array_equal(diagnostics.coefficients[-1], model.coef_)
+    # Only the last step meets the tolerance.
+    assert diagnostics.relative_decrements[-1] <= diagnostics.tol
+    assert np.all(diagnostics.relative_decrements[:-1] > diagnostics.tol)
+    # Fisher scoring decreases the penalized deviance here.
+    assert np.all(np.diff(diagnostics.deviances) <= 1e-9)
+
+
+@pytest.mark.filterwarnings("ignore::glm.glm.ConvergenceWarning")
+def test_fit_diagnostics_when_stopped_early() -> None:
+    X, y = _gamma_data()
+    diagnostics = GLM(Gamma()).fit(X, y, max_iter=2).fit_diagnostics_
+    assert diagnostics is not None
+    assert diagnostics.n_iter == 2 and not diagnostics.converged
+    assert np.all(diagnostics.relative_decrements > diagnostics.tol)
+
+
+def _separated_data() -> tuple[np.ndarray, np.ndarray]:
+    x = np.linspace(-2.0, 2.0, 40)
+    return np.column_stack([np.ones(40), x]), (x > 0).astype(float)
+
+
+def test_failed_fit_keeps_its_diagnostics() -> None:
+    X, y = _separated_data()
+    model = GLM(Bernoulli())
+    with pytest.raises(ValueError, match="not finite.*fit_diagnostics_"):
+        model.fit(X, y)
+    # Retrievable after an uncaught error, as when working interactively.
+    diagnostics = model.fit_diagnostics_
+    assert diagnostics is not None and not diagnostics.converged
+    assert diagnostics.n_iter >= 1
+    # The separation signature: the slope grows along the path.
+    slopes = diagnostics.coefficients[:, 1]
+    finite = slopes[np.isfinite(slopes)]
+    assert finite[-1] > finite[1] > 0
+    assert not model.is_fit()
+
+
+def test_failed_refit_leaves_the_model_unfit() -> None:
+    rng = np.random.default_rng(154)
+    X = np.column_stack([np.ones(300), rng.normal(size=300)])
+    y = rng.binomial(1, 1 / (1 + np.exp(-X[:, 1]))).astype(float)
+    model = GLM(Bernoulli()).fit(X, y)
+    assert model.is_fit()
+    X_separated, y_separated = _separated_data()
+    with pytest.raises(ValueError, match="not finite"):
+        model.fit(X_separated, y_separated)
+    # No coefficients survive from the previous fit.
+    assert not model.is_fit()
+    assert model.coef_ is None and model.information_matrix_ is None
+    assert model.fit_diagnostics_ is not None
+
+
+def test_fit_failing_before_iterating_has_no_diagnostics() -> None:
+    X, _ = _separated_data()
+    model = GLM(Bernoulli())
+    # An all-zero binary response has no finite intercept, so the fit fails
+    # at its starting point, before any iterations.
+    with pytest.raises(ValueError, match="not finite"):
+        model.fit(X, np.zeros(X.shape[0]))
+    assert model.fit_diagnostics_ is None
