@@ -2,18 +2,25 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 import numpy.typing as npt
 import scipy.stats as sts
 from scipy.special import expit, rel_entr
 
+if TYPE_CHECKING:
+    from scipy.stats._distn_infrastructure import (
+        rv_continuous_frozen,
+        rv_discrete_frozen,
+    )
+
 from glm.types import (
     Deviance,
     InverseLinkDerivative,
     LinearPredictor,
     MeanVector,
+    ResidualVector,
     ResponseVector,
     DevianceWeights,
     PrecisionWeights,
@@ -109,6 +116,13 @@ class ExponentialFamily(ABC):
         sense. Pass a numpy Generator as rng to make draws reproducible; without
         one, draws come from numpy's global random state, so np.random.seed
         controls them.
+
+    quantile_residuals:
+        Randomized quantile residuals: each response's probability under its
+        fit distribution, mapped to the standard normal scale. Optional: the
+        default raises, as a family that specifies only a mean and variance,
+        such as QuasiPoisson, has no distribution function to compute them
+        from.
 
     Attributes
     ----------
@@ -294,6 +308,71 @@ class ExponentialFamily(ABC):
         )
         return score_weights
 
+    def quantile_residuals(
+        self,
+        y: ResponseVector,
+        mu: MeanVector,
+        dispersion: float,
+        precision_weights: PrecisionWeights | None = None,
+        rng: np.random.Generator | None = None,
+    ) -> ResidualVector:
+        """Randomized quantile residuals [1]: each response's probability
+        under its fit distribution F, mapped to the standard normal scale.
+
+        For a continuous response, the residual is Φ⁻¹(F(y)), where Φ is the
+        standard normal distribution function. If the model is right, F(y) is
+        uniform, so the residual is exactly standard normal, whatever the
+        family.
+
+        A discrete response has gaps between its values, so F(y) is not
+        uniform. Instead, the residual is Φ⁻¹(u), where u is drawn uniformly
+        from F(y⁻) to F(y), between the probabilities of a response below y and
+        of a response at most y. Spreading each response over its probability
+        mass makes u exactly uniform, so the residuals are exactly standard
+        normal when the model is right. This removes the stripes that other
+        residuals of a Poisson or Bernoulli model form in plots, one for each
+        value of y. As the residuals are random, look at more than one draw
+        before reading much into a single point.
+
+        Parameters
+        ----------
+        y: array, shape (n_samples, )
+            The response.
+
+        mu: array, shape (n_samples, )
+            The fit means.
+
+        dispersion: float
+            The dispersion φ, the fit model's dispersion_. It is 1 for families
+            without one.
+
+        precision_weights: array, shape (n_samples, )
+            How much more precise each response is than a single observation's,
+            as in sample: each response is the average of that many draws,
+            with variance dispersion * V(μ) / w. Discrete families need them to
+            be whole numbers, e.g. the trials behind a proportion of successes.
+
+        rng: numpy Generator
+            The source of the uniform draws for discrete families, as in
+            sample.
+
+        Returns
+        -------
+        residuals: array, shape (n_samples, )
+            The quantile residuals.
+
+        References
+        ----------
+        .. [1] P. K. Dunn and G. K. Smyth, "Randomized Quantile Residuals",
+           Journal of Computational and Graphical Statistics, 5(3), 1996,
+           pp. 236-244.
+        """
+        raise NotImplementedError(
+            f"{self!r} doesn't define a distribution function, which quantile "
+            "residuals need. Quasi-likelihood families, such as QuasiPoisson, "
+            "specify only a mean and variance, not a distribution."
+        )
+
     @abstractmethod
     def link(self, mu: MeanVector) -> LinearPredictor:
         pass
@@ -363,6 +442,21 @@ class Gaussian(ExponentialFamily):
         weights = 1.0 if precision_weights is None else precision_weights
         return _generator(rng).normal(mu, np.sqrt(dispersion / weights))
 
+    def quantile_residuals(
+        self,
+        y: ResponseVector,
+        mu: MeanVector,
+        dispersion: float,
+        precision_weights: PrecisionWeights | None = None,
+        rng: np.random.Generator | None = None,
+    ) -> ResidualVector:
+        # Φ⁻¹(F(y)) undoes the normal distribution function exactly, leaving
+        # the response's standardized distance from its mean, with no
+        # randomness.
+        weights = 1.0 if precision_weights is None else precision_weights
+        residuals: ResidualVector = (y - mu) * np.sqrt(weights / dispersion)
+        return residuals
+
 
 class Bernoulli(ExponentialFamily):
     """A Bernoulli exponential family, used to fit a classical logistic model.
@@ -430,6 +524,32 @@ class Bernoulli(ExponentialFamily):
         # The proportion of successes in w trials.
         trials = _are_whole_numbers(precision_weights, self)
         return _generator(rng).binomial(trials, mu) / trials
+
+    def quantile_residuals(
+        self,
+        y: ResponseVector,
+        mu: MeanVector,
+        dispersion: float,
+        precision_weights: PrecisionWeights | None = None,
+        rng: np.random.Generator | None = None,
+    ) -> ResidualVector:
+        # Each response is a proportion of successes in w trials (one, without
+        # precision weights), so their count is binomial.
+        trials = (
+            np.ones(y.shape, dtype=np.int64)
+            if precision_weights is None
+            else _are_whole_numbers(
+                precision_weights, self, "for quantile residuals of"
+            )
+        )
+        successes = _whole_number_totals(
+            y,
+            trials,
+            "Each response must be 0 or 1, or a proportion of successes with its "
+            "number of trials as its precision weight, so that y times the "
+            "precision weights are whole numbers of successes.",
+        )
+        return _discrete_quantile_residuals(sts.binom(trials, mu), successes, rng)
 
 
 class QuasiPoisson(ExponentialFamily):
@@ -513,6 +633,32 @@ class Poisson(QuasiPoisson):
 
     has_dispersion = False
 
+    def quantile_residuals(
+        self,
+        y: ResponseVector,
+        mu: MeanVector,
+        dispersion: float,
+        precision_weights: PrecisionWeights | None = None,
+        rng: np.random.Generator | None = None,
+    ) -> ResidualVector:
+        # Each response is the average of w counts (one, without precision
+        # weights), so their total is Poisson, with mean w * mu.
+        counts = (
+            np.ones(y.shape, dtype=np.int64)
+            if precision_weights is None
+            else _are_whole_numbers(
+                precision_weights, self, "for quantile residuals of"
+            )
+        )
+        totals = _whole_number_totals(
+            y,
+            counts,
+            "Each response must be a count, or an average of counts with their "
+            "number as its precision weight, so that y times the precision "
+            "weights are whole numbers.",
+        )
+        return _discrete_quantile_residuals(sts.poisson(counts * mu), totals, rng)
+
 
 class Gamma(ExponentialFamily):
     """A Gamma exponential family.
@@ -563,6 +709,21 @@ class Gamma(ExponentialFamily):
             shape, scale = shape * precision_weights, scale / precision_weights
         return _generator(rng).gamma(shape=shape, scale=scale)
 
+    def quantile_residuals(
+        self,
+        y: ResponseVector,
+        mu: MeanVector,
+        dispersion: float,
+        precision_weights: PrecisionWeights | None = None,
+        rng: np.random.Generator | None = None,
+    ) -> ResidualVector:
+        # The shape and scale of each response's distribution, as in sample.
+        shape: float | PrecisionWeights = 1 / dispersion
+        scale = mu * dispersion
+        if precision_weights is not None:
+            shape, scale = shape * precision_weights, scale / precision_weights
+        return _continuous_quantile_residuals(sts.gamma(a=shape, scale=scale), y)
+
 
 class Exponential(Gamma):
     """An Exponential distribution exponential family.
@@ -579,16 +740,73 @@ class Exponential(Gamma):
 
 
 def _are_whole_numbers(
-    precision_weights: PrecisionWeights, family: ExponentialFamily
+    precision_weights: PrecisionWeights,
+    family: ExponentialFamily,
+    purpose: str = "to sample from",
 ) -> npt.NDArray[np.int64]:
     """Precision weights as counts of draws to be averaged, which a discrete
-    family needs to be whole numbers."""
+    family needs to be whole numbers. purpose completes the error message,
+    e.g. "precision_weights must be whole numbers to sample from Poisson()"."""
     if not np.all(precision_weights == np.round(precision_weights)):
         raise ValueError(
-            f"precision_weights must be whole numbers to sample from {family!r}, "
+            f"precision_weights must be whole numbers {purpose} {family!r}, "
             "as each response is the average of that many draws."
         )
     return precision_weights.astype(np.int64)
+
+
+def _whole_number_totals(
+    y: ResponseVector, counts: npt.NDArray[np.int64], requirement: str
+) -> npt.NDArray[np.int64]:
+    """The totals behind responses that are averages over counts of draws, e.g.
+    the successes behind proportions of successes in counts of trials. Rounds
+    away the floating point error in y = total / count, and raises with the
+    requirement if a total isn't a whole number."""
+    totals = y * counts
+    rounded = np.round(totals)
+    if not np.allclose(totals, rounded, rtol=1e-9, atol=1e-9):
+        raise ValueError(requirement)
+    return rounded.astype(np.int64)
+
+
+def _continuous_quantile_residuals(
+    distribution: "rv_continuous_frozen", y: ResponseVector
+) -> ResidualVector:
+    """Φ⁻¹(F(y)) for each response's continuous distribution function F.
+
+    Each residual is computed from whichever tail is smaller, Φ⁻¹(F(y)) or
+    -Φ⁻¹(1 - F(y)), so that far tails keep their precision: F(y) rounds to
+    exactly 1 for a response only nine standard deviations above its mean,
+    while 1 - F(y) is still representable.
+    """
+    below, above = distribution.cdf(y), distribution.sf(y)
+    return np.asarray(
+        np.where(below < above, sts.norm.ppf(below), sts.norm.isf(above)),
+        dtype=np.float64,
+    )
+
+
+def _discrete_quantile_residuals(
+    distribution: "rv_discrete_frozen",
+    k: npt.NDArray[np.int64],
+    rng: np.random.Generator | None,
+) -> ResidualVector:
+    """Φ⁻¹(u), with u drawn uniformly between F(k - 1) and F(k), for each
+    whole number response k's discrete distribution function F.
+
+    As for continuous responses, each residual is computed from the smaller
+    tail: 1 - u is drawn alongside u, from the same uniform, between the
+    survival probabilities P(K > k) and P(K ≥ k).
+    """
+    below, at_most = distribution.cdf(k - 1), distribution.cdf(k)
+    above, at_least = distribution.sf(k), distribution.sf(k - 1)
+    v = _generator(rng).uniform(size=k.shape)
+    u = below + v * (at_most - below)
+    one_minus_u = at_least - v * (at_least - above)
+    return np.asarray(
+        np.where(u < one_minus_u, sts.norm.ppf(u), sts.norm.isf(one_minus_u)),
+        dtype=np.float64,
+    )
 
 
 def _generator(rng: np.random.Generator | None) -> np.random.Generator:

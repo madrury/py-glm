@@ -31,6 +31,7 @@ library in more depth than this README:
 3. [Inference and Bootstraps](examples/03-inference.ipynb)
 4. [Frequency and Precision Weights](examples/04-weights.ipynb)
 5. [Ridge Regularization and Cross Validation](examples/05-regularization.ipynb)
+6. [Residuals and Influence](examples/06-residuals.ipynb)
 
 ## Model Specification and Fitting
 
@@ -298,6 +299,67 @@ consistent with its use of `predict` across all exponential families.
 If the user would like to infer class assignments from a classification model,
 they will need to threshold the probability returned by `predict` manually. The
 author considers this best practice anyway.
+
+## Residuals
+A GLM's variance depends on its mean: a Poisson count with mean 0.25 that misses
+by 0.75 is a big miss, and one with mean 50 that misses by 0.75 is not. So there
+are several ways to scale the raw residual `y - μ`, each answering a different
+question:
+
+```python
+formula_model.residuals(df, offset=offset)                    # deviance, the default
+formula_model.residuals(df, kind="pearson", offset=offset)
+formula_model.residuals(df, kind="response", offset=offset)   # y - μ
+formula_model.residuals(df, kind="working", offset=offset)    # for partial residual plots
+formula_model.residuals(df, kind="quantile", offset=offset)
+```
+
+| `kind`       | Residual                       | Use                                                              |
+|--------------|--------------------------------|------------------------------------------------------------------|
+| `"response"` | `y - μ`                        | Misses in the response's units.                                  |
+| `"pearson"`  | `√w (y - μ) / √V(μ)`           | Misses in standard deviations; comparable across rows.           |
+| `"deviance"` | `sign(y - μ) √(w d(y, μ))`     | Each row's signed share of the deviance; the usual choice for plots. |
+| `"working"`  | `(y - μ) dη/dμ`                | Misses on the linear predictor's scale; partial residuals.       |
+| `"quantile"` | `Φ⁻¹(F(y))`, randomized if discrete | Exactly standard normal when the model is right.            |
+
+The offset and weights must be those the model was fit with, as for the
+bootstraps: leaving out an offset would silently compute residuals from the
+wrong means, so it raises. Precision weights `w` scale the Pearson and deviance
+residuals, since a more precise response should miss by less. Frequency weights
+don't: a row standing for `f` observations has the residual of each of them, so
+`np.sum(frequency_weights * residuals**2)` is the deviance.
+
+**Standardized residuals:** `standardized=True` divides Pearson or deviance
+residuals by `√(φ(1 - h))`, with `φ` the dispersion and `h` each row's leverage,
+so that every row's residual has about unit variance (R's `rstandard`). They are
+only available for the training data, and not for regularized models.
+
+**Quantile residuals:** The other residuals of a Poisson or Bernoulli model
+form stripes in plots, one for each value of `y`. Randomized quantile residuals
+(Dunn and Smyth, 1996) spread each response over its probability under the fit,
+so they're exactly standard normal if the model is right, whatever the family.
+Pass a numpy `Generator` as `rng` to make them reproducible. They need the
+response's distribution, so they aren't available for `QuasiPoisson`. The
+[residuals tutorial](examples/06-residuals.ipynb) compares them with the
+other kinds.
+
+### Leverage and Influence
+A row's *leverage* measures how strongly its own response pulls its fit toward
+itself; *Cook's distance* measures how far the coefficients would move if the
+row were left out:
+
+```python
+formula_model.leverage(df, offset=offset)
+formula_model.cooks_distance(df, offset=offset)
+```
+
+An observation is influential when it's both poorly fit and has leverage, and
+Cook's distance combines the two: values above about 1, or far above the rest,
+are worth checking. As R's `cooks.distance` does, it uses a one-step
+approximation to each refit, which is exact for Gaussian models. A row with
+frequency weight `f` stands for `f` observations, and gets the leverage and
+distance of each one, as in the expanded data. Like standardized residuals, both
+are only available for the training data, and not for regularized models.
 
 ## Parametric Inference
 We provide inference for fit coefficients, and for null hypotheses specified as

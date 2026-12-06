@@ -15,6 +15,7 @@ from glm.types import (
     CoefficientPath,
     CoefficientSummary,
     CoefficientVector,
+    CooksDistances,
     CovarianceMatrix,
     DesignFrame,
     DesignMatrix,
@@ -27,6 +28,7 @@ from glm.types import (
     ModelFormula,
     FrequencyWeights,
     InformationMatrix,
+    LeverageVector,
     LinearPredictor,
     MeanVector,
     Offset,
@@ -34,6 +36,8 @@ from glm.types import (
     RowSeries,
     PValueVector,
     PrecisionWeights,
+    ResidualKind,
+    ResidualVector,
     ResponseVector,
     ScoringStep,
     StandardErrorVector,
@@ -42,6 +46,7 @@ from glm.types import (
 from glm.utils import (
     check_full_rank,
     check_intercept,
+    check_residual_kind,
     check_standardization,
     default_X_names,
     default_y_name,
@@ -123,10 +128,11 @@ class FitDiagnostics:
 @dataclass(frozen=True)
 class FitInputs:
     """Records which optional inputs were used at the time a model was fit. This
-    is used so that a bootstrap resapling can validate it is given the same
-    ones. A bootstrap refits the model to data like the original's, so leaving
-    out an offset or weights used during fitting with would silently change the
-    model being bootstrapped.
+    is used so that a bootstrap resapling, or the residuals, can validate they
+    are given the same ones. A bootstrap refits the model to data like the
+    original's, so leaving out an offset or weights used during fitting with
+    would silently change the model being bootstrapped; leaving them out of the
+    residuals would silently compute them from the wrong means or scales.
 
     The has_binary_response flag records whether every response was 0 or 1. Then
     is used during bootstrap sampling: it determines whether precision weights
@@ -776,11 +782,396 @@ class GLM:
             data.required_response(), self._mean(data), data.deviance_weights()
         )
 
+    def residuals(
+        self,
+        X: DesignMatrix | DesignFrame,
+        y: ResponseVector | None = None,
+        *,
+        kind: ResidualKind = "deviance",
+        standardized: bool = False,
+        offset: Offset | RowSeries | None = None,
+        frequency_weights: FrequencyWeights | RowSeries | None = None,
+        precision_weights: PrecisionWeights | RowSeries | None = None,
+        rng: np.random.Generator | None = None,
+    ) -> ResidualVector:
+        """Return the residuals of a fit model on a given dataset, one per row.
+
+        A GLM's variance depends on its mean, so the raw miss y - μ means more
+        for a row with a small variance than for one with a large variance.
+        Each kind of residual measures the miss on a different scale. With
+        weights w (the precision weights; see below), V the family's variance
+        function, and d the unit deviance:
+
+          - "response": y - μ, in the response's units. Easy to explain, but
+            rows with large variances have large residuals, so they don't
+            compare across rows.
+          - "pearson": √w (y - μ) / √V(μ), the miss in standard deviations, up
+            to the dispersion. Their sum of squares over n - p is the Pearson
+            estimate of the dispersion.
+          - "deviance": sign(y - μ) √(w d(y, μ)), each row's signed share of
+            the deviance: their squares sum to deviance_. Usually closer to
+            normal than Pearson residuals, so the usual choice for plots.
+          - "working": (y - μ) dη/dμ, the miss on the scale of the linear
+            predictor, as Fisher scoring sees it. Added to a predictor's term
+            in the linear predictor, these give partial residuals, which show
+            whether the predictor needs a transformation, such as a spline.
+          - "quantile": Φ⁻¹ of each response's probability under its fit
+            distribution (see ExponentialFamily.quantile_residuals). They are
+            exactly standard normal if the model is right, even for a
+            discrete response, whose other residuals form stripes in plots,
+            one for each value of y. For discrete families they are
+            randomized, so each call gives different residuals unless rng is
+            seeded. Not available for QuasiPoisson, which has no distribution.
+
+        The offset and weights must be those the model was fit with, as for the
+        bootstraps. Leaving out an offset silently computes residuals from the
+        wrong means, so it raises instead.
+
+        Parameters
+        ----------
+        X: array, shape (n_samples, n_features) or pd.DataFrame
+            Data set.
+
+        y: array, shape (n_samples, )
+            The response. Required for a model fit without a formula, and must
+            not be supplied for a model fit with one, as the formula
+            determines the response.
+
+        kind: "response", "pearson", "deviance", "working" or "quantile"
+            The kind of residuals, as described above. Defaults to "deviance".
+
+        standardized: bool
+            Divide Pearson or deviance residuals by √(φ (1 - h)), where φ is
+            the dispersion_ and h the row's leverage, the diagonal of the hat
+            matrix. A row with high leverage pulls the fit toward itself, so
+            its residual is smaller than its response's spread alone suggests;
+            standardizing corrects for that, so that every row's residual has
+            about unit variance. These are R's rstandard. Only available for
+            the data the model was fit to, and not for regularized models, as
+            for leverage.
+
+        offset: array or pd.Series, shape (n_samples, )
+            Offsets to add on the linear predictor, as for fit.
+
+        frequency_weights: array or pd.Series, shape (n_samples, )
+            How many identical observations each row stands for, as for fit.
+            Each of a row's observations has the same residual, so they don't
+            change the residuals: a row with frequency weight f has the
+            residual of each of its f observations. Sum a statistic over the
+            observations by weighting the rows: the squared deviance residuals,
+            weighted by the frequency weights, sum to deviance_.
+
+        precision_weights: array or pd.Series, shape (n_samples, )
+            How much more precise each row's response is, as for fit. A more
+            precise response has a smaller variance, so they scale the Pearson
+            and deviance residuals by √w, and set the spread of each
+            response's distribution for quantile residuals. Rows with zero
+            precision weight have no distribution, so their quantile
+            residuals are NaN.
+
+        rng: numpy Generator
+            The source of randomness for the quantile residuals of a discrete
+            family. Without one, draws come from numpy's global random state.
+            Unused by the other kinds.
+
+        Returns
+        -------
+        residuals: array, shape (n_samples, )
+            The residuals.
+        """
+        if self.coef_ is None:
+            raise ValueError("Model is not fit, and has no residuals.")
+        check_residual_kind(kind)
+        if standardized and kind not in ("pearson", "deviance"):
+            raise ValueError(
+                f"Only Pearson and deviance residuals can be standardized, got "
+                f"kind={kind!r}. Quantile residuals are already on a unit "
+                f"scale, and response and working residuals aren't meant to be."
+            )
+        if standardized:
+            self._check_influence_available()
+        data = self._encode_like_fit(
+            X,
+            self.response_vector(X, y),
+            offset=offset,
+            frequency_weights=frequency_weights,
+            precision_weights=precision_weights,
+        )
+        η = self._linear_predictor(data)
+        μ = self.family.inv_link(η)
+        residuals = self._residuals(data, η, μ, kind, rng=rng)
+        if standardized:
+            leverages = self._leverage(data, η, μ)
+            residuals = residuals / np.sqrt(self.dispersion_ * (1 - leverages))
+        return residuals
+
+    def leverage(
+        self,
+        X: DesignMatrix | DesignFrame,
+        *,
+        offset: Offset | RowSeries | None = None,
+        frequency_weights: FrequencyWeights | RowSeries | None = None,
+        precision_weights: PrecisionWeights | RowSeries | None = None,
+    ) -> LeverageVector:
+        """Return the leverage of each row of the data the model was fit to:
+        the diagonal of the hat matrix, at the fit means,
+
+            h = w x (XᵗWX)⁻¹ xᵗ,
+
+        where x is the row of the design matrix, XᵗWX the information matrix,
+        and w the row's working weight (see ExponentialFamily.working_weights).
+
+        A row's leverage measures how strongly its own response pulls its fit
+        mean toward itself: a row far from the others in predictor space, or
+        with a large working weight, has high leverage. Leverages lie between
+        0 and 1, and sum to p, so a typical row has leverage p / n; rows with
+        a few times that are worth a look.
+
+        Only available for the data the model was fit to, with the offset and
+        weights it was fit with, as leverage measures a row's pull on the fit;
+        and not for regularized models, whose penalty changes each row's pull.
+
+        Parameters
+        ----------
+        X: array, shape (n_samples, n_features) or pd.DataFrame
+            The data the model was fit to.
+
+        offset: array or pd.Series, shape (n_samples, )
+            The offset the model was fit with.
+
+        frequency_weights: array or pd.Series, shape (n_samples, )
+            The frequency weights the model was fit with. A row with frequency
+            weight f stands for f observations, each with the leverage given
+            here, as in the expanded data. So the leverages, weighted by the
+            frequency weights, sum to p.
+
+        precision_weights: array or pd.Series, shape (n_samples, )
+            The precision weights the model was fit with. A more precise row
+            has a larger working weight, and so more leverage.
+
+        Returns
+        -------
+        leverages: array, shape (n_samples, )
+            The leverage of a single observation at each row.
+        """
+        if self.coef_ is None:
+            raise ValueError("Model is not fit, and has no leverages.")
+        self._check_influence_available()
+        data = self._encode_like_fit(
+            X,
+            None,
+            offset=offset,
+            frequency_weights=frequency_weights,
+            precision_weights=precision_weights,
+        )
+        η = self._linear_predictor(data)
+        return self._leverage(data, η, self.family.inv_link(η))
+
+    def cooks_distance(
+        self,
+        X: DesignMatrix | DesignFrame,
+        y: ResponseVector | None = None,
+        *,
+        offset: Offset | RowSeries | None = None,
+        frequency_weights: FrequencyWeights | RowSeries | None = None,
+        precision_weights: PrecisionWeights | RowSeries | None = None,
+    ) -> CooksDistances:
+        """Return Cook's distance for each row of the data the model was fit
+        to: how far the fit moves when the row's observation is left out.
+
+        Leaving out observation i moves the coefficients from β to β₍ᵢ₎. Cook's
+        distance measures that move in the metric of the coefficients'
+        covariance, so that it doesn't depend on the predictors' units:
+
+            D = (β - β₍ᵢ₎)ᵗ XᵗWX (β - β₍ᵢ₎) / (p φ).
+
+        Refitting once per row would be slow, so, as R's cooks.distance does,
+        we use the one step approximation to β₍ᵢ₎ from the full fit [1], which
+        gives
+
+            D = r² h / (p (1 - h)),
+
+        with r the row's standardized Pearson residual, h its leverage, φ the
+        dispersion_ and p the count of coefficients. For a Gaussian model it is
+        exact. So an observation is influential when it is poorly fit (large
+        r) *and* has leverage to pull the fit (large h): either alone is not
+        enough. Values above about 1, or far above the rest, mark observations
+        whose removal would change the conclusions, and are worth checking.
+
+        Only available for the data the model was fit to, and not for
+        regularized models, as for leverage.
+
+        Parameters
+        ----------
+        X: array, shape (n_samples, n_features) or pd.DataFrame
+            The data the model was fit to.
+
+        y: array, shape (n_samples, )
+            The response. Required for a model fit without a formula, and must
+            not be supplied for a model fit with one, as the formula
+            determines the response.
+
+        offset: array or pd.Series, shape (n_samples, )
+            The offset the model was fit with.
+
+        frequency_weights: array or pd.Series, shape (n_samples, )
+            The frequency weights the model was fit with. A row with frequency
+            weight f stands for f observations, and its distance is that of
+            leaving out one of them, as in the expanded data. Leaving out all
+            f at once would move the fit further.
+
+        precision_weights: array or pd.Series, shape (n_samples, )
+            The precision weights the model was fit with.
+
+        Returns
+        -------
+        distances: array, shape (n_samples, )
+            Cook's distance for each row.
+
+        References
+        ----------
+        .. [1] D. A. Williams, "Generalized Linear Model Diagnostics Using the
+           Deviance and Single Case Deletions", Journal of the Royal
+           Statistical Society, Series C, 36(2), 1987, pp. 181-191.
+        """
+        if self.coef_ is None or self.p is None:
+            raise ValueError("Model is not fit, and has no Cook's distances.")
+        self._check_influence_available()
+        data = self._encode_like_fit(
+            X,
+            self.response_vector(X, y),
+            offset=offset,
+            frequency_weights=frequency_weights,
+            precision_weights=precision_weights,
+        )
+        η = self._linear_predictor(data)
+        μ = self.family.inv_link(η)
+        pearson = self._residuals(data, η, μ, "pearson")
+        leverages = self._leverage(data, η, μ)
+        distances: CooksDistances = (
+            pearson**2 * leverages / (self.dispersion_ * self.p * (1 - leverages) ** 2)
+        )
+        return distances
+
+    def _encode_like_fit(
+        self,
+        X: DesignMatrix | DesignFrame,
+        response: ResponseVector | None,
+        *,
+        offset: Offset | RowSeries | None,
+        frequency_weights: FrequencyWeights | RowSeries | None,
+        precision_weights: PrecisionWeights | RowSeries | None,
+    ) -> EncodedData:
+        """Encode data for a fit model, raising unless it comes with the same
+        optional inputs, an offset and each kind of weights, that the model was
+        fit with (see FitInputs)."""
+        # Set together with coef_ when fitting.
+        assert self.fit_inputs_ is not None
+        data = EncodedData.from_inputs(
+            X,
+            self.design_matrix(X),
+            response,
+            offset=offset,
+            frequency_weights=frequency_weights,
+            precision_weights=precision_weights,
+        )
+        self.fit_inputs_.check(data)
+        return data
+
+    def _residuals(
+        self,
+        data: EncodedData,
+        η: LinearPredictor,
+        μ: MeanVector,
+        kind: ResidualKind,
+        rng: np.random.Generator | None = None,
+    ) -> ResidualVector:
+        """The unstandardized residuals of the given kind; see residuals."""
+        y = data.required_response()
+        weights = data.precision_weights_or_ones()
+        residuals: ResidualVector
+        match kind:
+            case "response":
+                residuals = y - μ
+            case "pearson":
+                residuals = (
+                    np.sqrt(weights) * (y - μ) / np.sqrt(self.family.variance(μ))
+                )
+            case "deviance":
+                # Rounding can leave a unit deviance a hair below zero when y
+                # is very near μ.
+                unit_deviances = np.maximum(self.family.unit_deviance(y, μ), 0.0)
+                residuals = np.sign(y - μ) * np.sqrt(weights * unit_deviances)
+            case "working":
+                residuals = (y - μ) / self.family.d_inv_link(η, μ)
+            case "quantile":
+                residuals = np.full(data.n_rows, np.nan)
+                has_weight = weights > 0
+                residuals[has_weight] = self.family.quantile_residuals(
+                    y[has_weight],
+                    μ[has_weight],
+                    self.dispersion_,
+                    (
+                        None
+                        if data.precision_weights is None
+                        else data.precision_weights[has_weight]
+                    ),
+                    rng=rng,
+                )
+        return residuals
+
+    def _check_influence_available(self) -> None:
+        """Raise for a regularized model, for which the leverages, and the
+        statistics built on them, aren't available."""
+        if self._is_regularized():
+            raise ValueError(
+                "Leverages, standardized residuals and Cook's distances are not "
+                "available for regularized models: the penalty changes each "
+                "row's leverage on the fit."
+            )
+
+    def _leverage(
+        self, data: EncodedData, η: LinearPredictor, μ: MeanVector
+    ) -> LeverageVector:
+        """The leverage of a single observation at each row of the training
+        data, at the fit means; see leverage. The working weight w includes
+        the row's precision weight, but not its frequency weight, so that each
+        of the observations a row stands for has the leverage it has in the
+        expanded data.
+
+        The leverages are only meaningful for the data the model was fit to,
+        so this raises unless data gives back the information matrix of the
+        fit: the same design matrix, offset, and weights.
+        """
+        assert self.information_matrix_ is not None
+        X = data.design
+        information = self._information_matrix(X, η, μ, data.deviance_weights())
+        if information.shape != self.information_matrix_.shape or not np.allclose(
+            information, self.information_matrix_, rtol=1e-8, atol=0.0
+        ):
+            raise ValueError(
+                "Leverages, and the standardized residuals and Cook's distances "
+                "built on them, measure each row's pull on the fit, so they're "
+                "only available for the data the model was fit to: pass the "
+                "same X, offset and weights as to fit."
+            )
+        working_weights = self.family.working_weights(
+            η, μ, data.precision_weights_or_ones()
+        )
+        # x (XᵗWX)⁻¹ xᵗ for each row, without forming the n x n hat matrix.
+        solved = np.linalg.solve(self.information_matrix_, X.T)
+        leverages: LeverageVector = working_weights * np.einsum("ij,ji->i", X, solved)
+        return leverages
+
+    def _linear_predictor(self, data: EncodedData) -> LinearPredictor:
+        """The fit model's linear predictor, Xβ + offset, for encoded data."""
+        assert self.coef_ is not None
+        η: LinearPredictor = data.design @ self.coef_ + data.offset_or_zeros()
+        return η
+
     def _mean(self, data: EncodedData) -> MeanVector:
         """The fit model's estimate of E[y | X] for encoded data."""
-        assert self.coef_ is not None
-        η = data.design @ self.coef_ + data.offset_or_zeros()
-        return self.family.inv_link(η)
+        return self.family.inv_link(self._linear_predictor(data))
 
     def design_matrix(self, X: DesignMatrix | DesignFrame) -> DesignMatrix:
         """Return the design matrix a fit model uses for the given data.

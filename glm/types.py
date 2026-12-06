@@ -202,6 +202,26 @@ intervals."""
 type UnitDeviances = npt.NDArray[np.float64]
 """Each observation's contribution to the deviance, shape (n,)."""
 
+# Residuals.
+type ResidualKind = Literal["response", "pearson", "deviance", "working", "quantile"]
+"""The scale on which to measure each row's departure from the fit: y - μ in
+the response's units; scaled by its standard deviation (Pearson); its signed
+share of the deviance; on the linear predictor's scale (working); or the normal
+quantile of its probability under the fit (randomized quantile)."""
+
+type ResidualVector = npt.NDArray[np.float64]
+"""A residual for each row of the data, shape (n,)."""
+
+type LeverageVector = npt.NDArray[np.float64]
+"""The leverage of a single observation at each row of the training data, the
+diagonal of the hat matrix, shape (n,). A row with frequency weight f stands for
+f observations, each with this leverage."""
+
+type CooksDistances = npt.NDArray[np.float64]
+"""Cook's distance for a single observation at each row of the training data,
+shape (n,): how far the fit's coefficients move when it is left out, in the
+metric of their covariance."""
+
 type Deviance = float
 """A (possibly penalized) deviance."""
 
