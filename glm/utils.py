@@ -7,10 +7,12 @@ import numpy.typing as npt
 
 from glm.types import (
     DesignMatrix,
+    ResidualKind,
     Standardization,
 )
 
 STANDARDIZATIONS: tuple[str, ...] = get_args(Standardization.__value__)
+RESIDUAL_KINDS: tuple[str, ...] = get_args(ResidualKind.__value__)
 
 
 def has_intercept_column(X: DesignMatrix) -> bool:
@@ -82,6 +84,11 @@ def check_standardization(standardize: object) -> None:
         raise ValueError(
             f"standardize must be one of {STANDARDIZATIONS}, got {standardize!r}."
         )
+
+
+def check_residual_kind(kind: object) -> None:
+    if kind not in RESIDUAL_KINDS:
+        raise ValueError(f"kind must be one of {RESIDUAL_KINDS}, got {kind!r}.")
 
 
 def check_integer_at_least(name: str, value: object, minimum: int) -> None:
