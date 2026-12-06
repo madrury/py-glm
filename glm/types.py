@@ -217,6 +217,11 @@ type LeverageVector = npt.NDArray[np.float64]
 diagonal of the hat matrix, shape (n,). A row with frequency weight f stands for
 f observations, each with this leverage."""
 
+type CooksDistances = npt.NDArray[np.float64]
+"""Cook's distance for a single observation at each row of the training data,
+shape (n,): how far the fit's coefficients move when it is left out, in the
+metric of their covariance."""
+
 type Deviance = float
 """A (possibly penalized) deviance."""
 

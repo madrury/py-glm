@@ -340,6 +340,24 @@ so they're exactly standard normal if the model is right, whatever the family.
 Pass a numpy `Generator` as `rng` to make them reproducible. They need the
 response's distribution, so they aren't available for `QuasiPoisson`.
 
+### Leverage and Influence
+A row's *leverage* measures how strongly its own response pulls its fit toward
+itself; *Cook's distance* measures how far the coefficients would move if the
+row were left out:
+
+```python
+formula_model.leverage(df, offset=offset)
+formula_model.cooks_distance(df, offset=offset)
+```
+
+An observation is influential when it's both poorly fit and has leverage, and
+Cook's distance combines the two: values above about 1, or far above the rest,
+are worth checking. As R's `cooks.distance` does, it uses a one-step
+approximation to each refit, which is exact for Gaussian models. A row with
+frequency weight `f` stands for `f` observations, and gets the leverage and
+distance of each one, as in the expanded data. Like standardized residuals, both
+are only available for the training data, and not for regularized models.
+
 ## Parametric Inference
 We provide inference for fit coefficients, and for null hypotheses specified as
 linear constraints.

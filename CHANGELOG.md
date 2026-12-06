@@ -13,6 +13,9 @@ of an existing analysis are marked **(changes results)**.
   given the same offset and weights the model was fit with.
 - `ExponentialFamily.quantile_residuals`, implemented for every family with a
   distribution: all but `QuasiPoisson`.
+- `GLM.leverage` and `GLM.cooks_distance`, the hat matrix diagonal and the
+  one-step approximation to each observation's influence on the coefficients,
+  as R's `hatvalues` and `cooks.distance`.
 
 ## 0.2.0
 October 28th 2026.
