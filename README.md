@@ -31,6 +31,7 @@ library in more depth than this README:
 3. [Inference and Bootstraps](examples/03-inference.ipynb)
 4. [Frequency and Precision Weights](examples/04-weights.ipynb)
 5. [Ridge Regularization and Cross Validation](examples/05-regularization.ipynb)
+6. [Residuals and Influence](examples/06-residuals.ipynb)
 
 ## Model Specification and Fitting
 
@@ -338,7 +339,9 @@ form stripes in plots, one for each value of `y`. Randomized quantile residuals
 (Dunn and Smyth, 1996) spread each response over its probability under the fit,
 so they're exactly standard normal if the model is right, whatever the family.
 Pass a numpy `Generator` as `rng` to make them reproducible. They need the
-response's distribution, so they aren't available for `QuasiPoisson`.
+response's distribution, so they aren't available for `QuasiPoisson`. The
+[residuals tutorial](examples/06-residuals.ipynb) compares them with the
+other kinds.
 
 ### Leverage and Influence
 A row's *leverage* measures how strongly its own response pulls its fit toward

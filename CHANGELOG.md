@@ -16,6 +16,7 @@ of an existing analysis are marked **(changes results)**.
 - `GLM.leverage` and `GLM.cooks_distance`, the hat matrix diagonal and the
   one-step approximation to each observation's influence on the coefficients,
   as R's `hatvalues` and `cooks.distance`.
+- A tutorial notebook on residuals, `examples/06-residuals.ipynb`.
 
 ## 0.2.0
 October 28th 2026.
