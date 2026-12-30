@@ -145,7 +145,7 @@ class ExponentialFamily(ABC):
         Returns
         -------
         distribution: TestDistribution
-            Assumed distribution of test staistic under the null hypothesis.
+            Assumed distribution of test statistic under the null hypothesis.
         """
         if self.has_dispersion:
             return TestDistribution("t", "t", sts.t(df=residual_df))
@@ -165,14 +165,14 @@ class ExponentialFamily(ABC):
         q: int
             Count of linearly independent constraints.
 
-        residual_df: float
+        residual_dof: float
             The residual degrees of freedom. Used in the case where dispersion
             is estimated, becomes the dof parameter for the denominator of F.
 
         Returns
         -------
         distribution: TestDistribution
-            Assumed distribution of test staistic under the null hypothesis.
+            Assumed distribution of test statistic under the null hypothesis.
         """
         if self.has_dispersion:
             return TestDistribution(
